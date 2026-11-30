@@ -427,6 +427,12 @@ class AdminFranchiseScopeTests(unittest.IsolatedAsyncioTestCase):
                 )
             self.assertEqual(ctx.exception.status_code, 403)
 
+            with self.assertRaises(HTTPException) as ctx:
+                await admin_rentals_router.restore_rental(
+                    str(self.rental_b_id), _make_request(), db
+                )
+            self.assertEqual(ctx.exception.status_code, 403)
+
     async def test_lockers_scoped_and_foreign_locker_forbidden(self):
         async with TestSessionLocal() as db:
             response = await admin_lockers_router.list_admin_lockers(_make_request(), db)

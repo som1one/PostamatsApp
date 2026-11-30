@@ -36,11 +36,13 @@ from backend.utils.rental_cancellation import (
     reset_pin_after_pickup_cancel,
 )
 from backend.utils.rental_serialization import rental_is_overdue, serialize_rental_detail
+from backend.utils.reservation_utils import ensure_utc
 from backend.utils.return_photos import (
     load_latest_returned_rentals,
     load_return_report_views,
     serialize_admin_return_report,
 )
+from backend.utils.return_requests import get_active_return_request_for_rental
 
 router = APIRouter(prefix="/api/admin/rentals", tags=["admin-rentals"])
 
@@ -519,6 +521,86 @@ async def cancel_rental(
     return response
 
 
+@router.post("/{rental_id}/restore")
+async def restore_rental(
+    rental_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    admin, _ = await get_current_admin(request, db)
+    rid = _parse_rental_id(rental_id)
+    rental = await db.get(Rental, rid, with_for_update=True)
+    if rental is None:
+        raise HTTPException(status_code=404, detail="RENTAL_NOT_FOUND")
+    await ensure_rental_in_scope(db, franchise_city_ids(admin), rental)
+    if rental.status != RentalStatus.INCIDENT:
+        raise HTTPException(status_code=409, detail="В аренду можно вернуть только инцидент.")
+
+    unit = await db.get(InventoryUnit, rental.inventory_unit_id, with_for_update=True)
+    if unit is None or unit.status not in (InventoryStatus.RETURN_PENDING, InventoryStatus.RENTED):
+        raise HTTPException(status_code=409, detail="Текущий статус товара не позволяет восстановить аренду.")
+
+    other_rental = await db.scalar(
+        select(Rental.id)
+        .where(
+            Rental.inventory_unit_id == unit.id,
+            Rental.id != rid,
+            Rental.status.not_in((RentalStatus.COMPLETED, RentalStatus.CANCELLED)),
+        )
+        .limit(1)
+    )
+    if other_rental is not None:
+        raise HTTPException(status_code=409, detail="У товара уже есть другая незавершённая аренда.")
+    if await get_active_return_request_for_rental(db, rid) is not None:
+        raise HTTPException(status_code=409, detail="У аренды ещё есть незавершённая заявка на возврат.")
+
+    incident_reason = rental.cancel_reason
+    if ensure_utc(rental.planned_end_at) <= datetime.now(timezone.utc):
+        rental.status = RentalStatus.OVERDUE
+        rental.overdue_started_at = rental.overdue_started_at or rental.planned_end_at
+    else:
+        rental.status = RentalStatus.ACTIVE
+        rental.overdue_started_at = None
+    rental.cancel_reason = None
+    rental.return_locker_id = None
+    rental.actual_end_at = None
+    rental.completed_at = None
+    unit.status = InventoryStatus.RENTED
+    unit.locker_cell_id = None
+
+    payload = {
+        "fromStatus": RentalStatus.INCIDENT.value,
+        "toStatus": rental.status.value,
+        "incidentReason": incident_reason,
+    }
+    db.add(
+        RentalEvent(
+            rental_id=rid,
+            event_type="admin_restore_rental",
+            from_status=RentalStatus.INCIDENT,
+            to_status=rental.status,
+            source=RentalEventSource.ADMIN,
+            payload_json=payload,
+        )
+    )
+    record_admin_audit(
+        db,
+        admin_account_id=admin.id,
+        action="rental.restore",
+        request=request,
+        resource_type="rental",
+        resource_id=rid,
+        payload=payload,
+    )
+    try:
+        await db.commit()
+    except Exception as exc:
+        await db.rollback()
+        raise HTTPException(status_code=500, detail="RENTAL_RESTORE_FAILED") from exc
+
+    return {"data": {"rental": {"id": str(rid), "status": payload["toStatus"]}}}
+
+
 @router.post("/{rental_id}/force-complete")
 async def force_complete_rental(
     rental_id: str,
@@ -527,7 +609,7 @@ async def force_complete_rental(
 ):
     admin, _ = await get_current_admin(request, db)
     rid = _parse_rental_id(rental_id)
-    rental = await db.get(Rental, rid)
+    rental = await db.get(Rental, rid, with_for_update=True)
     if rental is None:
         raise HTTPException(status_code=404, detail="RENTAL_NOT_FOUND")
     await ensure_rental_in_scope(db, franchise_city_ids(admin), rental)
@@ -593,7 +675,7 @@ async def delete_rental(
 ):
     admin, _ = await get_current_admin(request, db)
     rid = _parse_rental_id(rental_id)
-    rental = await db.get(Rental, rid)
+    rental = await db.get(Rental, rid, with_for_update=True)
     if rental is None:
         raise HTTPException(status_code=404, detail="RENTAL_NOT_FOUND")
     await ensure_rental_in_scope(db, franchise_city_ids(admin), rental)

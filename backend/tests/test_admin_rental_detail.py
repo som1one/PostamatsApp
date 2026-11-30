@@ -23,11 +23,14 @@ os.environ["ESI_DEV_STUB"] = "true"
 os.environ["UPLOAD_DEV_STUB"] = "true"
 
 from fastapi import Request  # noqa: E402
+from httpx import ASGITransport, AsyncClient  # noqa: E402
+from sqlalchemy import select  # noqa: E402
 
-from backend.main import app  # noqa: E402,F401  (регистрирует модели в metadata)
+from backend.main import app  # noqa: E402
 from backend.core.database import Base, SessionLocal, engine  # noqa: E402
 from backend.core.settings import settings  # noqa: E402
 from backend.models.admin_account import AdminAccount  # noqa: E402
+from backend.models.admin_audit_event import AdminAuditEvent  # noqa: E402
 from backend.models.city import City  # noqa: E402
 from backend.models.condition_report import ConditionReport  # noqa: E402
 from backend.models.condition_report_photo import ConditionReportPhoto  # noqa: E402
@@ -61,6 +64,8 @@ from backend.routers.admin import rentals as admin_rentals_router  # noqa: E402
 from backend.utils import return_photos as return_photos_utils  # noqa: E402
 from backend.utils.admin_auth_utils import hash_password  # noqa: E402
 from backend.utils.products_utils import public_media_url  # noqa: E402
+from backend.utils.rental_return_flow import start_rental_return  # noqa: E402
+from backend.utils.return_requests import fail_return_request  # noqa: E402
 
 
 def _make_request() -> Request:
@@ -337,6 +342,73 @@ class AdminRentalDetailTests(unittest.IsolatedAsyncioTestCase):
         # Платежи брони отвалились вместе со ссылкой, но карточка живая.
         self.assertEqual(detail["payments"], [])
         self.assertEqual(detail["user"]["name"], "Иван Иванов")
+
+    async def _time_out_return(self, planned_end_at: datetime):
+        async with SessionLocal() as db:
+            rental = await db.get(Rental, self.rental_id)
+            rental.status = RentalStatus.RETURN_IN_PROGRESS
+            rental.return_locker_id = self.locker_id
+            rental.planned_end_at = planned_end_at
+            cell = await db.get(LockerCell, self.cell_id)
+            cell.status = LockerCellStatus.RESERVED
+            old_request = ReturnRequest(
+                id=uuid4(),
+                rental_id=self.rental_id,
+                locker_id=self.locker_id,
+                cell_id=self.cell_id,
+                pin="4821",
+                status=ReturnRequestStatus.CREATED,
+                requested_at=self.now - timedelta(minutes=35),
+                deadline_at=self.now - timedelta(minutes=5),
+            )
+            db.add(old_request)
+            await fail_return_request(db, request=old_request, reason="return_timeout")
+            await db.commit()
+            return old_request.id
+
+    async def test_restore_incident_allows_another_return(self):
+        planned_end_at = self.now + timedelta(hours=2)
+        old_request_id = await self._time_out_return(planned_end_at)
+        url = f"/api/admin/rentals/{self.rental_id}/restore"
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post(url)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["data"]["rental"]["status"], "active")
+            retry = await client.post(url)
+            self.assertEqual(retry.status_code, 409)
+
+        detail = await self._detail()
+        self.assertIsNone(detail["timeline"]["cancelReason"])
+        self.assertIsNone(detail["returnLocker"])
+        self.assertEqual(detail["inventoryUnit"]["status"], "rented")
+        event_types = [event["eventType"] for event in detail["rental"]["events"]]
+        self.assertCountEqual(event_types, ["return_incident", "admin_restore_rental"])
+
+        async with SessionLocal() as db:
+            audit = (
+                await db.scalars(select(AdminAuditEvent).where(AdminAuditEvent.resource_id == self.rental_id))
+            ).one()
+            self.assertEqual(audit.admin_account_id, self.admin_id)
+            self.assertEqual(audit.action, "rental.restore")
+            self.assertEqual(audit.payload_json["incidentReason"], "return_timeout")
+            old_request = await db.get(ReturnRequest, old_request_id)
+            self.assertEqual(old_request.status, ReturnRequestStatus.FAILED)
+            self.assertEqual(old_request.failure_reason, "return_timeout")
+            rental = await db.get(Rental, self.rental_id)
+            self.assertEqual(rental.planned_end_at.replace(tzinfo=timezone.utc), planned_end_at)
+            with patch("backend.utils.rental_return_flow.reserve_cell_with_pin"):
+                new_request = await start_rental_return(db, rental=rental, return_locker_id=self.locker_id)
+            self.assertNotEqual(new_request["id"], str(old_request_id))
+            self.assertEqual(new_request["status"], "created")
+
+    async def test_restore_incident_marks_expired_rental_overdue(self):
+        planned_end_at = self.now - timedelta(hours=1)
+        await self._time_out_return(planned_end_at)
+        async with SessionLocal() as db:
+            result = await admin_rentals_router.restore_rental(str(self.rental_id), _make_request(), db)
+            self.assertEqual(result["data"]["rental"]["status"], "overdue")
+            rental = await db.get(Rental, self.rental_id)
+            self.assertEqual(rental.overdue_started_at.replace(tzinfo=timezone.utc), planned_end_at)
 
     # --- Блок «Фото при возврате» ---------------------------------------
 

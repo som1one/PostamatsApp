@@ -3278,6 +3278,7 @@ function renderRentalDetailModal() {
       }Принудительно завершить — закрыть как успешный возврат (без вебхука).</p>
       <div class="user-detail-action-row">
         ${canTakeBack ? `<button type="button" class="ghost-button" data-rental-detail-cancel>Снять аренду</button>` : ""}
+        ${r.status === "incident" ? `<button type="button" class="ghost-button" data-rental-detail-restore>Вернуть в аренду</button>` : ""}
         <button type="button" class="table-danger-button" data-rental-detail-force-complete>Форс-мажор: завершить</button>
       </div>
     </div>
@@ -3578,7 +3579,7 @@ async function handleRentalDetailClick(event) {
   }
 
   const btn = root.closest(
-    "[data-rental-detail-cancel], [data-rental-detail-force-complete], [data-rental-detail-delete], [data-return-confirm-ready]",
+    "[data-rental-detail-cancel], [data-rental-detail-restore], [data-rental-detail-force-complete], [data-rental-detail-delete], [data-return-confirm-ready]",
   );
   if (!btn) {
     return;
@@ -3603,6 +3604,17 @@ async function handleRentalDetailClick(event) {
       }
       await authorizedRequest(`/api/admin/rentals/${safeId}/cancel`, { method: "POST" });
       showToast("success", "Аренда снята.");
+      await reloadRentalsContext();
+    } else if (btn.hasAttribute("data-rental-detail-restore")) {
+      if (
+        !window.confirm(
+          "Вернуть в аренду? Подтвердите, что вещь осталась у клиента. Он сможет оформить возврат заново.",
+        )
+      ) {
+        return;
+      }
+      await authorizedRequest(`/api/admin/rentals/${safeId}/restore`, { method: "POST" });
+      showToast("success", "Аренда восстановлена.");
       await reloadRentalsContext();
     } else if (btn.hasAttribute("data-rental-detail-force-complete")) {
       if (
