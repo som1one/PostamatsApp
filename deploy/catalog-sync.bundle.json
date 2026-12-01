@@ -525,7 +525,7 @@
           "name": "1 день",
           "durationType": "day",
           "durationValue": 1,
-          "baseAmount": "650.00",
+          "baseAmount": "690.00",
           "currency": "RUB",
           "isActive": true,
           "sortOrder": 1
