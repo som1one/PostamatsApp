@@ -58,6 +58,7 @@ export type ProductListItem = {
   available: boolean;
   availableLockerCount: number;
   availableUnitCount?: number;
+  nextAvailableDate?: string | null;
 };
 
 export type FeaturedProduct = {
@@ -105,6 +106,7 @@ export type ProductDetail = {
     /** Закреплено за постаматом, включая занятые сейчас (бронь, на руках):
      * их можно бронировать на свободные даты. */
     bookableUnits?: number;
+    nextAvailableDate?: string | null;
   }>;
 };
 

@@ -119,13 +119,18 @@ export function ProductDetailClient({ productRef }: { productRef: string }) {
   const preselectedDurationType = searchParams.get("durationType") || "";
   const preselectedDurationValue = Number(searchParams.get("durationValue") || 0);
   const rescheduleReservationId = searchParams.get("reservationId") || "";
+  const requestedStartDate = searchParams.get("startDate");
+  const preselectedStartDate = requestedStartDate && /^\d{4}-\d{2}-\d{2}$/.test(requestedStartDate)
+    && requestedStartDate >= todayInputValue() ? requestedStartDate : null;
   const [cities, setCities] = useState<City[]>([]);
   const [cityLockers, setCityLockers] = useState<Locker[]>([]);
   const [cityId, setCityId] = useState("");
   const [product, setProduct] = useState<ProductDetail | null>(null);
   const [lockerId, setLockerId] = useState("");
-  const [date, setDate] = useState(todayInputValue);
-  const [endDate, setEndDate] = useState(tomorrowInputValue);
+  const [date, setDate] = useState(() => preselectedStartDate ?? todayInputValue());
+  const [endDate, setEndDate] = useState(() => preselectedStartDate
+    ? shiftInputDate(preselectedStartDate, 1)
+    : tomorrowInputValue());
   const [pricing, setPricing] = useState<PricingQuote | null>(null);
   const [busyDates, setBusyDates] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
@@ -408,7 +413,7 @@ export function ProductDetailClient({ productRef }: { productRef: string }) {
           Number.isFinite(preselectedDurationValue) &&
           preselectedDurationValue > 0
         ) {
-          const startISO = todayInputValue();
+          const startISO = preselectedStartDate ?? todayInputValue();
           const start = new Date(`${startISO}T00:00:00`);
           if (!Number.isNaN(start.getTime())) {
             const next = new Date(start);
@@ -424,6 +429,9 @@ export function ProductDetailClient({ productRef }: { productRef: string }) {
             ? current
             : item.availableLockers.find((locker) => locker.lockerId === preselectedLockerId)
                 ?.lockerId ||
+              (preselectedStartDate && item.availableLockers.find(
+                (locker) => locker.nextAvailableDate === preselectedStartDate,
+              )?.lockerId) ||
               // Сначала постамат, где вещь можно забрать уже сегодня.
               item.availableLockers.find((locker) => locker.availableUnits > 0)?.lockerId ||
               item.availableLockers[0]?.lockerId ||
@@ -449,6 +457,7 @@ export function ProductDetailClient({ productRef }: { productRef: string }) {
     preselectedDurationType,
     preselectedDurationValue,
     preselectedLockerId,
+    preselectedStartDate,
     productRef,
     rescheduleReservationId,
   ]);

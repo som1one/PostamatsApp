@@ -55,6 +55,7 @@ from backend.models.rental_event import RentalEvent  # noqa: E402
 from backend.models.reservation import Reservation  # noqa: E402
 from backend.models.user import User  # noqa: E402
 from backend.routers.reservation import _get_available_inventory_unit  # noqa: E402
+from backend.utils.esi_client import reserve_cell_with_pin  # noqa: E402
 from backend.utils.products_utils import (  # noqa: E402
     compute_busy_dates_for_product,
     load_available_lockers_for_product,
@@ -341,6 +342,97 @@ class ReservationHandoverTests(unittest.IsolatedAsyncioTestCase):
 
     # ── тесты ───────────────────────────────────────────────────
 
+    async def test_ps5_december_5_booking_holds_cell_only_from_pickup_start(self):
+        now = datetime(2026, 12, 2, 12, tzinfo=MSK).astimezone(timezone.utc)
+        pickup = datetime(2026, 12, 5, tzinfo=MSK).astimezone(timezone.utc)
+        await self._seed_unit_in_cell(InventoryStatus.RESERVED)
+        auth = await self._login_customer()
+        reservation_id = await self._seed_paid_reservation(
+            user_id=self.customer_id, pickup_at=pickup,
+        )
+        async with SessionLocal() as db:
+            reservation = await db.get(Reservation, reservation_id)
+            reservation.created_at = now - timedelta(minutes=10)
+            await db.commit()
+
+        with (
+            patch("backend.routers.reservation.datetime", wraps=datetime) as booking_clock,
+            patch("backend.utils.products_utils.datetime", wraps=datetime) as catalog_clock,
+            patch("backend.routers.reservation.reserve_cell_with_pin", new_callable=AsyncMock) as confirm_pin,
+            patch("backend.utils.reservation_auto_confirm.reserve_cell_with_pin", wraps=reserve_cell_with_pin) as scheduler_pin,
+        ):
+            booking_clock.now.return_value = now
+            catalog_clock.now.return_value = now
+            response = await self.client.post(f"/reservations/{reservation_id}/confirm", headers=auth, json={})
+            self.assertEqual(response.status_code, 200, response.text)
+            data = response.json()["data"]
+            self.assertIsNone(data["rental"])
+            self.assertEqual(data["handover"]["reason"], "pickup_scheduled")
+            confirm_pin.assert_not_awaited()
+
+            for day in (2, 3, 4):
+                catalog_clock.now.return_value = datetime(2026, 12, day, tzinfo=MSK).astimezone(timezone.utc)
+                response = await self.client.get("/products", params={"cityId": str(self.city_id)})
+                self.assertEqual(response.status_code, 200, response.text)
+                card = response.json()["data"]["products"][0]
+                self.assertEqual((card["name"], card["availableLockerCount"], card["availableUnitCount"]), ("PS5", 1, 1))
+                self.assertIsNone(card["nextAvailableDate"])
+
+            # Днём 4 декабря полных суток до следующей выдачи уже нет.
+            catalog_clock.now.return_value = pickup - timedelta(hours=12)
+            response = await self.client.get("/products", params={"cityId": str(self.city_id)})
+            self.assertEqual(response.status_code, 200, response.text)
+            card = response.json()["data"]["products"][0]
+            self.assertEqual((card["availableLockerCount"], card["availableUnitCount"]), (0, 0))
+            self.assertEqual(card["nextAvailableDate"], "2026-12-06")
+
+            dates = await self.client.get(f"/products/{self.product_id}/busy-dates", params={"lockerId": str(self.locker_id)})
+            self.assertEqual(dates.json()["data"]["busyDates"], ["2026-12-05"])
+            async with SessionLocal() as db:
+                before = await _get_available_inventory_unit(
+                    self.locker_id, self.product_id, db,
+                    desired_start=pickup - timedelta(days=1), desired_end=pickup,
+                )
+                overlapping = await _get_available_inventory_unit(
+                    self.locker_id, self.product_id, db,
+                    desired_start=pickup - timedelta(days=1), desired_end=pickup + timedelta(days=1),
+                )
+                self.assertEqual(before.id, self.unit_id)
+                self.assertIsNone(overlapping)
+
+            await auto_confirm_paid_reservations(now=pickup - timedelta(seconds=1))
+            scheduler_pin.assert_not_awaited()
+            self.assertIsNone(await self._get_rental_for(reservation_id))
+            async with SessionLocal() as db:
+                cell = await db.get(LockerCell, self.cell_id)
+                self.assertEqual(cell.status, LockerCellStatus.OCCUPIED)
+
+            await auto_confirm_paid_reservations(now=pickup)
+            await auto_confirm_paid_reservations(now=pickup + timedelta(minutes=1))
+            scheduler_pin.assert_awaited_once()
+            rental = await self._get_rental_for(reservation_id)
+            self.assertEqual(rental.status, RentalStatus.PICKUP_READY)
+            self.assertEqual(_utc(rental.starts_at), pickup)
+            self.assertEqual(_utc(rental.pickup_expires_at), pickup + timedelta(days=1))
+            async with SessionLocal() as db:
+                cell = await db.get(LockerCell, self.cell_id)
+                self.assertEqual(cell.status, LockerCellStatus.RESERVED)
+
+            catalog_clock.now.return_value = pickup
+            response = await self.client.get("/products", params={"lockerId": str(self.locker_id)})
+            self.assertEqual(response.status_code, 200, response.text)
+            card = response.json()["data"]["products"][0]
+            self.assertEqual((card["availableLockerCount"], card["availableUnitCount"]), (0, 0))
+            self.assertEqual(card["nextAvailableDate"], "2026-12-06")
+
+    async def test_catalog_does_not_count_an_overdue_console(self):
+        await self._seed_unit_on_hands(planned_end_in=-timedelta(days=1))
+        response = await self.client.get("/products", params={"cityId": str(self.city_id)})
+        self.assertEqual(response.status_code, 200, response.text)
+        card = response.json()["data"]["products"][0]
+        self.assertEqual((card["availableLockerCount"], card["availableUnitCount"]), (0, 0))
+        self.assertIsNone(card["nextAvailableDate"])
+
     async def test_booking_ahead_while_unit_is_on_hands(self):
         """Весь путь: занято → бронь → ожидание → возврат → проверка → PIN."""
         holder_rental_id = await self._seed_unit_on_hands(planned_end_in=timedelta(hours=2))
@@ -466,9 +558,11 @@ class ReservationHandoverTests(unittest.IsolatedAsyncioTestCase):
         await auto_confirm_paid_reservations()
         self.assertIsNone(await self._get_rental_for(reservation_id))
 
-        # Оператор подтвердил возврат — следующий тик выдаёт PIN.
+        # По возврату вещь готова, а PIN появится в день выдачи.
         await self._set_unit_status(InventoryStatus.AVAILABLE)
         await auto_confirm_paid_reservations()
+        self.assertIsNone(await self._get_rental_for(reservation_id))
+        await auto_confirm_paid_reservations(now=pickup_at)
 
         rental = await self._get_rental_for(reservation_id)
         self.assertIsNotNone(rental)
@@ -527,6 +621,9 @@ class ReservationHandoverTests(unittest.IsolatedAsyncioTestCase):
         )
 
         await auto_confirm_paid_reservations()
+        self.assertIsNone(await self._get_rental_for(earlier))
+        self.assertIsNone(await self._get_rental_for(later))
+        await auto_confirm_paid_reservations(now=_msk_midnight(2))
 
         self.assertIsNotNone(await self._get_rental_for(earlier))
         self.assertIsNone(await self._get_rental_for(later))
@@ -543,7 +640,7 @@ class ReservationHandoverTests(unittest.IsolatedAsyncioTestCase):
             unit = await db.get(InventoryUnit, self.unit_id)
             reservation = await db.get(Reservation, later)
             blocker = await get_handover_blocker(
-                db, reservation, unit, now=datetime.now(timezone.utc)
+                db, reservation, unit, now=_msk_midnight(2)
             )
         self.assertEqual(blocker, "unit_held")
 

@@ -1,10 +1,13 @@
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta, timezone
 from uuid import UUID
 
 from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.settings import settings
-from backend.models.enums import InventoryStatus, LockerStatus
+from backend.models.enums import InventoryStatus, LockerStatus, RentalStatus
 from backend.models.inventory_unit import InventoryUnit
 from backend.models.locker_cell import LockerCell
 from backend.models.locker_location import LockerLocation
@@ -15,7 +18,7 @@ from backend.utils.lockers_utils import (
     LOCKER_CELL_STATUSES_BLOCKING_AVAILABILITY,
     price_plan_to_minor_units,
 )
-from backend.utils.reservation_utils import calculate_planned_end_at
+from backend.utils.reservation_utils import LOCAL_DAY_TZ, ensure_utc
 
 
 async def aggregate_available_in_city(
@@ -312,8 +315,8 @@ async def load_available_lockers_for_product(
 ) -> list[dict]:
     """Постаматы, где товар можно взять или забронировать.
 
-    ``availableUnits`` — сколько единиц лежит в ячейках и свободно прямо
-    сейчас. ``bookableUnits`` — сколько вообще закреплено за постаматом,
+    ``availableUnits`` — сколько единиц можно забронировать на сегодня.
+    ``bookableUnits`` — сколько вообще закреплено за постаматом,
     включая занятые бронью и выданные из него на руки: на них принимаем
     бронь на даты, когда вещь освободится. Занятость по дням отдаёт
     ``compute_busy_dates_for_product``.
@@ -331,18 +334,6 @@ async def load_available_lockers_for_product(
             LockerLocation.name,
             LockerLocation.address,
             LockerLocation.status,
-            func.sum(
-                case(
-                    (
-                        and_(
-                            InventoryUnit.status.in_((InventoryStatus.AVAILABLE, InventoryStatus.AWAITING_CONFIRMATION)),
-                            LockerCell.status.not_in(LOCKER_CELL_STATUSES_BLOCKING_AVAILABILITY)
-                        ),
-                        1
-                    ),
-                    else_=0,
-                )
-            ).label("units"),
             func.sum(
                 case(
                     (
@@ -382,7 +373,7 @@ async def load_available_lockers_for_product(
             "name": row.name,
             "address": row.address,
             "status": row.status.value,
-            "availableUnits": int(row.units or 0),
+            "availableUnits": 0,
             "bookableUnits": int(row.bookable or 0),
         }
         for row in result
@@ -431,6 +422,12 @@ async def load_available_lockers_for_product(
         )
         entry["bookableUnits"] += int(row.units or 0)
 
+    availability = await load_catalog_availability(db, [product_id], city_id=city_id, by_locker=True)
+    for location_id, entry in lockers.items():
+        stock = availability.get(location_id, CatalogAvailability())
+        entry["availableUnits"] = stock.unit_count
+        entry["nextAvailableDate"] = stock.next_date.isoformat() if stock.next_date else None
+
     return sorted(lockers.values(), key=lambda item: item["name"])
 
 
@@ -449,13 +446,132 @@ async def find_price_plan(
     return (await db.scalars(stmt)).first()
 
 
+@dataclass(frozen=True)
+class CatalogAvailability:
+    unit_count: int = 0
+    locker_count: int = 0
+    next_date: date | None = None
+
+
+async def load_catalog_availability(
+    db: AsyncSession,
+    product_ids: list[UUID],
+    *,
+    city_id: UUID | None = None,
+    locker_id: UUID | None = None,
+    by_locker: bool = False,
+    now: datetime | None = None,
+) -> dict[UUID, CatalogAvailability]:
+    from backend.models.rental import Rental
+    from backend.utils.esi_client import locker_can_take_bookings
+    from backend.utils.reservation_handover import (
+        HANDOVER_READY_UNIT_STATUSES,
+        bookable_unit_locations,
+        load_booking_conflicts,
+    )
+
+    if not product_ids:
+        return {}
+    now = now or datetime.now(timezone.utc)
+    today = now.astimezone(LOCAL_DAY_TZ).date()
+
+    # Витрина оформляет аренду посуточно. Берём самый короткий активный
+    # тариф товара, чтобы не обещать окно, в которое тариф не помещается.
+    minimum_days = dict((await db.execute(
+        select(PricePlan.product_id, func.min(PricePlan.duration_value))
+        .where(
+            PricePlan.product_id.in_(product_ids),
+            PricePlan.is_active.is_(True),
+            PricePlan.duration_type == "day",
+            PricePlan.duration_value > 0,
+        )
+        .group_by(PricePlan.product_id)
+    )).all())
+    if not minimum_days:
+        return {}
+
+    by_id = {}
+    for stmt, location in bookable_unit_locations():
+        stmt = (
+            stmt.add_columns(LockerLocation)
+            .join(LockerLocation, LockerLocation.id == location)
+            .where(
+                InventoryUnit.product_id.in_(minimum_days),
+                LockerLocation.status == LockerStatus.ONLINE,
+            )
+        )
+        if city_id is not None:
+            stmt = stmt.where(LockerLocation.city_id == city_id)
+        if locker_id is not None:
+            stmt = stmt.where(location == locker_id)
+        for unit, locker in await db.execute(stmt):
+            if locker_can_take_bookings(locker):
+                by_id[unit.id] = (unit, locker.id)
+
+    on_hands = [unit.id for unit, _ in by_id.values() if unit.locker_cell_id is None]
+    expected_returns = {}
+    if on_hands:
+        expected_returns = dict((await db.execute(
+            select(Rental.inventory_unit_id, func.max(Rental.planned_end_at))
+            .where(
+                Rental.inventory_unit_id.in_(on_hands),
+                Rental.status == RentalStatus.ACTIVE,
+                Rental.planned_end_at > now,
+            )
+            .group_by(Rental.inventory_unit_id)
+        )).all())
+
+    conflicts = await load_booking_conflicts(db, [unit for unit, _ in by_id.values()], now=now)
+    units_today: dict[UUID, int] = defaultdict(int)
+    lockers_today: dict[UUID, set[UUID]] = defaultdict(set)
+    next_dates: dict[UUID, date] = {}
+
+    def day_at_or_after(moment: datetime) -> datetime:
+        local = moment.astimezone(LOCAL_DAY_TZ)
+        midnight = datetime.combine(local.date(), time.min, tzinfo=LOCAL_DAY_TZ)
+        return midnight if local == midnight else midnight + timedelta(days=1)
+
+    for unit, location_id in by_id.values():
+        product_id = unit.product_id
+        if unit.id in expected_returns:
+            start = day_at_or_after(ensure_utc(expected_returns[unit.id]))
+        elif unit.status in HANDOVER_READY_UNIT_STATUSES and unit.locker_cell_id is not None:
+            start = now.astimezone(LOCAL_DAY_TZ)
+        else:
+            # Включая просроченный возврат без известной даты готовности.
+            continue
+
+        duration = timedelta(days=minimum_days[product_id])
+        for blocked_from, blocked_until in sorted(conflicts[unit.id]):
+            if start + duration <= blocked_from:
+                break
+            if blocked_until > start:
+                start = day_at_or_after(blocked_until)
+
+        key = location_id if by_locker else product_id
+        day = start.date()
+        if day == today:
+            units_today[key] += 1
+            lockers_today[key].add(location_id)
+        elif key not in next_dates or day < next_dates[key]:
+            next_dates[key] = day
+
+    return {
+        key: CatalogAvailability(
+            unit_count=units_today[key],
+            locker_count=len(lockers_today[key]),
+            next_date=None if units_today[key] else next_dates.get(key),
+        )
+        for key in units_today.keys() | next_dates.keys()
+    }
+
+
 def serialize_product_list_item(
     product,
     plan: PricePlan | None,
     cover_url: str | None,
     available: bool,
-    available_locker_count: int,
-    unit_count: int,
+    availability: CatalogAvailability,
     category_name: str | None = None,
 ) -> dict:
     price_from = (
@@ -474,8 +590,9 @@ def serialize_product_list_item(
         "priceFrom": price_from,
         "currency": currency,
         "available": available,
-        "availableLockerCount": available_locker_count,
-        "availableUnitCount": unit_count,
+        "availableLockerCount": availability.locker_count,
+        "availableUnitCount": availability.unit_count,
+        "nextAvailableDate": availability.next_date.isoformat() if availability.next_date else None,
     }
 
 
@@ -486,151 +603,29 @@ async def compute_busy_dates_for_product(
     locker_id: UUID | None = None,
     exclude_reservation_id: UUID | None = None,
 ) -> list[str]:
-    """Возвращает отсортированный список занятых дат (YYYY-MM-DD, локальный
-    московский день) для товара.
-
-    Дата считается занятой, если все доступные для бронирования экземпляры
-    заняты в этот день. Если передан ``locker_id`` — считаем
-    занятость только по этому постамату (товар в разных постаматах
-    независим). Эти даты фронт делает недоступными в календаре, при этом
-    сам товар остаётся в каталоге.
-
-    Важно: метод не отвечает за защиту от двойного бронирования (она
-    обеспечивается статусом инвентаря на этапе создания брони). Это лишь
-    подсказка для UI, какие дни заняты. Правила обязаны совпадать с
-    проверкой пересечений в ``_get_available_inventory_unit``, иначе
-    календарь предложит дату, на которой оформление упадёт.
-    """
-
-    from datetime import date, datetime, time, timedelta, timezone
-
-    from backend.models.inventory_unit import InventoryUnit
-    from backend.models.rental import Rental
-    from backend.models.reservation import Reservation
-    from backend.models.enums import RentalStatus, ReservationStatus, InventoryStatus
-    from backend.utils.reservation_handover import (
-        AWAITING_PICKUP_RENTAL_STATUSES,
-        is_unit_on_hands,
-        load_bookable_units,
-    )
-
-    local_tz = timezone(timedelta(hours=3))
-    now = datetime.now(timezone.utc)
-
-    def _utc(value: datetime) -> datetime:
-        if value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc)
-        return value.astimezone(timezone.utc)
-
-    def _to_local_date(value: datetime) -> date:
-        if value.tzinfo is None:
-            value = value.replace(tzinfo=timezone.utc)
-        return value.astimezone(local_tz).date()
+    """Дни, в которые заняты все экземпляры товара в выбранном постамате."""
+    from backend.utils.reservation_handover import load_bookable_units, load_booking_conflicts
 
     units = await load_bookable_units(db, locker_id=locker_id, product_id=product_id)
     if not units:
         return []
-    busy_by_unit: dict[UUID, set[date]] = {unit.id: set() for unit in units}
-
-    # 1) Брони, занимающие даты: ещё не отменённые/не истёкшие.
-    active_res_statuses = (
-        ReservationStatus.CREATED,
-        ReservationStatus.AWAITING_PAYMENT,
-        ReservationStatus.PAYMENT_AUTHORIZED,
+    conflicts = await load_booking_conflicts(
+        db,
+        units,
+        now=datetime.now(timezone.utc),
+        exclude_reservation_id=exclude_reservation_id,
     )
-    res_conditions = [
-        Reservation.inventory_unit_id.in_(busy_by_unit),
-        Reservation.status.in_(active_res_statuses),
-    ]
-    if exclude_reservation_id is not None:
-        res_conditions.append(Reservation.id != exclude_reservation_id)
-    reservations = list((await db.scalars(select(Reservation).where(*res_conditions))).all())
-
-    # 2) Аренды, занимающие даты: ещё не завершённые/не отменённые.
-    # Аренду связываем с товаром через её inventory_unit (reservation_id
-    # может быть NULL для ручных/служебных кейсов).
-    from sqlalchemy import or_, and_
-    two_days_ago = datetime.now(timezone.utc) - timedelta(days=2)
-
-    busy_rental_statuses = (
-        RentalStatus.PICKUP_READY,
-        RentalStatus.PICKUP_OPENED,
-        RentalStatus.ACTIVE,
-        RentalStatus.OVERDUE,
-        RentalStatus.RETURN_IN_PROGRESS,
-        RentalStatus.INCIDENT,
-    )
-    rental_conditions = [
-        or_(
-            Rental.status.in_(busy_rental_statuses),
-            and_(
-                Rental.status == RentalStatus.COMPLETED,
-                Rental.actual_end_at >= two_days_ago,
-                # Если оператор уже подтвердил возврат (инвентарь AVAILABLE),
-                # дату считаем свободной — товар снова готов к аренде.
-                InventoryUnit.status != InventoryStatus.AVAILABLE,
-            )
-        ),
-        InventoryUnit.id.in_(busy_by_unit),
-    ]
-    if exclude_reservation_id is not None:
-        # Exclude the rental generated by the reservation we're rescheduling
-        rental_conditions.append(
-            or_(
-                Rental.reservation_id.is_(None),
-                Rental.reservation_id != exclude_reservation_id,
-            )
-        )
-    rentals = list(
-        (
-            await db.execute(
-                select(Rental, InventoryUnit)
-                .join(InventoryUnit, Rental.inventory_unit_id == InventoryUnit.id)
-                .where(*rental_conditions)
-            )
-        ).all()
-    )
-
-    def _mark_range(unit_id: UUID, start: datetime | None, end: datetime | None) -> None:
-        if start is None or end is None:
-            return
-        start_d = _to_local_date(start)
-        end_d = _to_local_date(end)
-        if end_d < start_d:
-            return
-        cur = start_d
-        # Защита от аномально больших диапазонов (например, кривой
-        # planned_end_at) — не строим больше года дат.
-        for _ in range(366):
-            busy_by_unit[unit_id].add(cur)
-            if cur >= end_d:
-                break
-            cur = cur + timedelta(days=1)
-
-    for res in reservations:
-        start = res.pickup_at or res.created_at
-        end = calculate_planned_end_at(
-            start, res.duration_type, res.duration_value
-        )
-        _mark_range(res.inventory_unit_id, start, end)
-
-    for rental, unit in rentals:
-        start = rental.starts_at or rental.created_at
-        if rental.status == RentalStatus.COMPLETED:
-            if not rental.actual_end_at:
+    busy_by_unit = []
+    for ranges in conflicts.values():
+        days = set()
+        for start, end in ranges:
+            if end <= start:
                 continue
-            end = rental.actual_end_at
-        else:
-            end = rental.planned_end_at
-            if rental.status in AWAITING_PICKUP_RENTAL_STATUSES:
-                # Вещь отложена в ячейке под эту выдачу: раньше неё её
-                # никому не отдать, даже если даты до неё свободны.
-                if start is None or _utc(start) > now:
-                    start = now
-            elif is_unit_on_hands(unit) and end is not None and _utc(end) < now:
-                # Возврат просрочен, вещи в постамате всё ещё нет.
-                end = now
-        _mark_range(unit.id, start, end)
-
-    busy = set.intersection(*busy_by_unit.values())
-    return sorted(d.isoformat() for d in busy)
+            start_day = start.astimezone(LOCAL_DAY_TZ).date()
+            last_day = (end - timedelta(microseconds=1)).astimezone(LOCAL_DAY_TZ).date()
+            # Дата на границе принадлежит следующей аренде, если предыдущая
+            # заканчивается ровно в полночь.
+            for offset in range(min((last_day - start_day).days + 1, 366)):
+                days.add(start_day + timedelta(days=offset))
+        busy_by_unit.append(days)
+    return sorted(day.isoformat() for day in set.intersection(*busy_by_unit))

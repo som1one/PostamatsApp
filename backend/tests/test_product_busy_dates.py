@@ -214,7 +214,7 @@ class ProductBusyDatesTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_active_reservation_blocks_dates(self) -> None:
         ids = await self._seed()
-        pickup = datetime(2026, 7, 10, 12, 0, tzinfo=MSK)
+        pickup = datetime(2026, 7, 10, tzinfo=MSK)
         async with self.SessionLocal() as db:
             res = Reservation(
                 id=uuid4(), user_id=ids["user_id"], product_id=ids["product_id"],
@@ -254,7 +254,7 @@ class ProductBusyDatesTests(unittest.IsolatedAsyncioTestCase):
     async def test_locker_filter_scopes_busy_dates(self) -> None:
         ids = await self._seed()
         other_locker = uuid4()
-        pickup = datetime(2026, 7, 10, 12, 0, tzinfo=MSK)
+        pickup = datetime(2026, 7, 10, tzinfo=MSK)
         async with self.SessionLocal() as db:
             res = Reservation(
                 id=uuid4(), user_id=ids["user_id"], product_id=ids["product_id"],

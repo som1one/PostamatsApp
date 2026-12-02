@@ -21,9 +21,9 @@ POST /reservations/{id}/confirm через секунды после оплат�
    следующего тика.
 
 Тот же sweep выдаёт вещь броням, оформленным заранее: пока она на руках у
-предыдущего клиента или на проверке после возврата, бронь ждёт оплаченной
-(см. backend.utils.reservation_handover), а аренда с PIN создаётся здесь,
-как только вещь освободилась.
+предыдущего клиента, на проверке после возврата или до начала выдачи
+бронь ждёт оплаченной. Аренда с PIN создаётся, когда наступило время
+выдачи и вещь готова к получению.
 
 Свежие брони (моложе AUTO_CONFIRM_MIN_AGE_SECONDS) не трогаем, чтобы
 не гоняться с confirm-запросом фронта сразу после оплаты.
@@ -31,7 +31,7 @@ POST /reservations/{id}/confirm через секунды после оплат�
 import logging
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from backend.core.database import SessionLocal
 from backend.models.enums import (
@@ -70,15 +70,15 @@ logger = logging.getLogger(__name__)
 AUTO_CONFIRM_MIN_AGE_SECONDS = 90
 
 
-async def auto_confirm_paid_reservations() -> None:
-    now = datetime.now(timezone.utc)
+async def auto_confirm_paid_reservations(*, now: datetime | None = None) -> None:
+    now = now or datetime.now(timezone.utc)
     min_created = now - timedelta(seconds=AUTO_CONFIRM_MIN_AGE_SECONDS)
 
     async with SessionLocal() as db:
         stmt = select(Reservation).where(
             Reservation.status == ReservationStatus.PAYMENT_AUTHORIZED,
             Reservation.created_at <= min_created,
-        )
+        ).order_by(func.coalesce(Reservation.pickup_at, Reservation.created_at), Reservation.created_at)
         reservations = list((await db.scalars(stmt)).all())
         if not reservations:
             return
@@ -87,11 +87,16 @@ async def auto_confirm_paid_reservations() -> None:
         # шаге 2 не откатило продление и бронь не умерла в проходе
         # экспирации. ──
         extended = 0
+        due_ids = []
         for reservation in reservations:
             deadline = calculate_paid_reservation_expires_at(reservation)
             if ensure_utc(reservation.expires_at) < deadline:
                 reservation.expires_at = deadline
                 extended += 1
+            if deadline > now and (
+                reservation.pickup_at is None or ensure_utc(reservation.pickup_at) <= now
+            ):
+                due_ids.append(reservation.id)
         if extended:
             try:
                 await db.commit()
@@ -101,28 +106,34 @@ async def auto_confirm_paid_reservations() -> None:
                 logger.exception("Failed to commit paid reservation extension")
                 return
 
-        # ── Шаг 2: confirm. Каждая бронь в своей транзакции. ──
-        for reservation in reservations:
-            if ensure_utc(reservation.expires_at) <= now:
-                # Продление не помогло (день выдачи прошёл) — оставляем
-                # проходу экспирации: он отменит бронь и вернёт холд.
-                continue
+    # Отдельная сессия на выдачу освобождает блокировку и позволяет
+    # обработать остальные брони после сбоя ESI.
+    for reservation_id in due_ids:
+        async with SessionLocal() as db:
             try:
-                await _confirm_reservation(db, reservation, now)
+                reservation = await db.get(Reservation, reservation_id)
+                if reservation is not None:
+                    await _confirm_reservation(db, reservation, now)
             except EsiReserveError as exc:
                 await db.rollback()
                 logger.warning(
                     "Auto-confirm: ESI reserve failed for reservation %s: %s (will retry)",
-                    reservation.id,
+                    reservation_id,
                     exc,
                 )
             except Exception:
                 await db.rollback()
-                logger.exception("Auto-confirm failed for reservation %s", reservation.id)
+                logger.exception("Auto-confirm failed for reservation %s", reservation_id)
 
 
 async def _confirm_reservation(db, reservation: Reservation, now: datetime) -> None:
     """Повторяет переход confirm-эндпоинта (routers/reservation.py)."""
+    inventory_unit = await db.get(
+        InventoryUnit, reservation.inventory_unit_id, with_for_update=True, populate_existing=True
+    )
+    await db.refresh(reservation)
+    if reservation.status != ReservationStatus.PAYMENT_AUTHORIZED or ensure_utc(reservation.expires_at) <= now:
+        return
     # Фронт мог успеть подтвердить параллельно — тогда rental уже есть.
     existing = (
         await db.scalars(
@@ -141,7 +152,6 @@ async def _confirm_reservation(db, reservation: Reservation, now: datetime) -> N
         # Постамат офлайн/не бронируем — подождём следующего тика.
         return
 
-    inventory_unit = await db.get(InventoryUnit, reservation.inventory_unit_id)
     blocker = await get_handover_blocker(db, reservation, inventory_unit, now=now)
     if blocker is not None:
         # Штатное ожидание (вещь на руках или на проверке) может длиться
@@ -182,7 +192,7 @@ async def _confirm_reservation(db, reservation: Reservation, now: datetime) -> N
         pickup_pin=pickup_pin,
         status=RentalStatus.PICKUP_READY,
         pickup_expires_at=calculate_handover_pickup_expires_at(
-            now, starts_at, waited=waited
+            now, starts_at, waited=waited, booked_at=reservation.created_at
         ),
         starts_at=starts_at,
         planned_end_at=calculate_planned_end_at(

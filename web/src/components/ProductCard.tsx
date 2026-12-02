@@ -1,12 +1,15 @@
 import Link from "next/link";
 import { ArrowRight, ImageIcon, MapPinned, PackageCheck } from "lucide-react";
 import type { ProductListItem } from "@/shared/api/types";
-import { formatCountRu, formatMoney } from "@/shared/format";
+import { formatCountRu, formatDate, formatMoney } from "@/shared/format";
 import { resolvePublicAssetUrl } from "@/shared/media";
 
 export function ProductCard({ product }: { product: ProductListItem }) {
-  const href = `/catalog/${product.slug || product.id}`;
+  const nextDate = product.nextAvailableDate;
+  const href = `/catalog/${product.slug || product.id}${nextDate ? `?startDate=${encodeURIComponent(nextDate)}` : ""}`;
   const coverUrl = resolvePublicAssetUrl(product.coverUrl);
+  const unitCount = product.availableUnitCount ?? 0;
+  const availableToday = unitCount > 0 && product.availableLockerCount > 0;
 
   return (
     <article className="card product-card" data-product-slug={product.slug || product.id}>
@@ -18,8 +21,8 @@ export function ProductCard({ product }: { product: ProductListItem }) {
             <ImageIcon size={44} />
           </div>
         )}
-        <span className={`availability-badge ${product.available ? "is-available" : ""}`}>
-          {product.available ? "В наличии" : product.availableLockerCount === 0 ? "Недоступно" : "Нет в наличии"}
+        <span className={`availability-badge ${availableToday ? "is-available" : ""}`}>
+          {availableToday ? "В наличии сегодня" : "Сегодня недоступно"}
         </span>
       </Link>
       <div className="product-body">
@@ -30,20 +33,26 @@ export function ProductCard({ product }: { product: ProductListItem }) {
             <p className="product-description">{product.shortDescription}</p>
           ) : null}
         </div>
-        <div className="product-facts">
-          <span>
-            <MapPinned size={15} />
-            {formatCountRu(product.availableLockerCount, [
-              "постамат",
-              "постамата",
-              "постаматов",
-            ])}
-          </span>
-          <span>
-            <PackageCheck size={15} />
-            {product.availableUnitCount ?? 0} шт.
-          </span>
-        </div>
+        {availableToday ? (
+          <div className="product-facts">
+            <span>
+              <MapPinned size={15} />
+              {formatCountRu(product.availableLockerCount, [
+                "постамат",
+                "постамата",
+                "постаматов",
+              ])}
+            </span>
+            <span>
+              <PackageCheck size={15} />
+              {unitCount} шт.
+            </span>
+          </div>
+        ) : nextDate ? (
+          <div className="product-facts">
+            <span>Ближайшая аренда — {formatDate(nextDate)}</span>
+          </div>
+        ) : null}
         <div className="product-meta">
           <strong className="product-price">от {formatMoney(product.priceFrom, product.currency)}</strong>
           <Link className="button button-dark product-action" href={href}>

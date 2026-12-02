@@ -562,7 +562,7 @@ async def list_my_reservations(
             unit = await db.get(InventoryUnit, reservation.inventory_unit_id)
             waiting_for_unit = (
                 await get_handover_blocker(db, reservation, unit, now=now)
-            ) is not None
+            ) not in (None, "pickup_scheduled")
 
         items.append(
             {
@@ -606,6 +606,10 @@ async def cancel_my_reservation(
         raise HTTPException(status_code=404, detail="RESERVATION_NOT_FOUND")
     if reservation.user_id != user.id:
         raise HTTPException(status_code=403, detail="RESERVATION_FORBIDDEN")
+
+    # Отмена и выдача берут одну блокировку перед возвратом денег или записью PIN.
+    await db.get(InventoryUnit, reservation.inventory_unit_id, with_for_update=True, populate_existing=True)
+    await db.refresh(reservation)
 
     cancellable_statuses = (
         ReservationStatus.CREATED,

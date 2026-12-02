@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, BackgroundTasks
@@ -47,11 +47,10 @@ from backend.utils.esi_client import (
     reserve_cell_with_pin,
 )
 from backend.utils.reservation_handover import (
-    AWAITING_PICKUP_RENTAL_STATUSES,
     calculate_handover_pickup_expires_at,
     claim_next_booking_notice,
     get_handover_blocker,
-    is_unit_on_hands,
+    load_booking_conflicts,
     load_bookable_units,
     release_unit_from_reservation,
     waited_for_unit,
@@ -128,122 +127,42 @@ async def _get_available_inventory_unit(
     source_reservation: Reservation | None = None,
     desired_start: datetime | None = None,
     desired_end: datetime | None = None,
+    *,
+    lock: bool = False,
 ) -> InventoryUnit | None:
-    from backend.models.reservation import Reservation
-    from backend.models.rental import Rental
-    from backend.models.enums import ReservationStatus, RentalStatus
-    from backend.utils.reservation_utils import calculate_planned_end_at
-    from datetime import timezone
-
-    # Вместе с лежащими в ячейках берём и выданные из этого постамата:
-    # вещь на руках можно бронировать на даты после её возврата.
-    units = await load_bookable_units(db, locker_id=locker_id, product_id=product_id)
-
+    units = await load_bookable_units(
+        db, locker_id=locker_id, product_id=product_id, lock=lock
+    )
     if not units:
         return None
 
-    # Sort so AVAILABLE units are preferred
-    units.sort(key=lambda u: 0 if u.status == InventoryStatus.AVAILABLE else 1)
-
-    # If rescheduling, try to keep the same unit if it's still available/free
-    if source_reservation is not None and source_reservation.product_id == product_id and source_reservation.locker_id == locker_id:
-        source_unit = next((u for u in units if u.id == source_reservation.inventory_unit_id), None)
-        if source_unit:
-            units.remove(source_unit)
-            units.insert(0, source_unit)
-
-    if not desired_start or not desired_end:
+    # При переносе предпочитаем тот же экземпляр, иначе — свободный.
+    source_unit_id = (
+        source_reservation.inventory_unit_id
+        if source_reservation is not None
+        and source_reservation.product_id == product_id
+        and source_reservation.locker_id == locker_id
+        else None
+    )
+    units.sort(key=lambda unit: (unit.id != source_unit_id, unit.status != InventoryStatus.AVAILABLE))
+    if desired_start is None or desired_end is None:
         return units[0]
 
-    unit_ids = [u.id for u in units]
-
-    res_stmt = select(Reservation).where(
-        Reservation.inventory_unit_id.in_(unit_ids),
-        Reservation.status.in_((
-            ReservationStatus.CREATED,
-            ReservationStatus.AWAITING_PAYMENT,
-            ReservationStatus.PAYMENT_AUTHORIZED,
-        ))
+    conflicts = await load_booking_conflicts(
+        db,
+        units,
+        now=datetime.now(timezone.utc),
+        exclude_reservation_id=source_reservation.id if source_reservation is not None else None,
     )
-    active_reservations = (await db.scalars(res_stmt)).all()
-
-    from sqlalchemy import or_, and_
-    from datetime import timedelta
-    now = datetime.now(timezone.utc)
-    two_days_ago = now - timedelta(days=2)
-
-    rent_stmt = select(Rental).where(
-        Rental.inventory_unit_id.in_(unit_ids),
-        or_(
-            Rental.status.in_((
-                RentalStatus.PICKUP_READY,
-                RentalStatus.PICKUP_OPENED,
-                RentalStatus.ACTIVE,
-                RentalStatus.OVERDUE,
-                RentalStatus.RETURN_IN_PROGRESS,
-                RentalStatus.INCIDENT,
-            )),
-            and_(
-                Rental.status == RentalStatus.COMPLETED,
-                Rental.actual_end_at >= two_days_ago,
-            )
-        )
+    start, end = ensure_utc(desired_start), ensure_utc(desired_end)
+    return next(
+        (
+            unit for unit in units
+            if all(end <= blocked_from or blocked_until <= start
+                   for blocked_from, blocked_until in conflicts[unit.id])
+        ),
+        None,
     )
-    active_rentals = (await db.scalars(rent_stmt)).all()
-
-    def to_utc(dt):
-        if dt.tzinfo is None:
-            return dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc)
-
-    d_start = to_utc(desired_start)
-    d_end = to_utc(desired_end)
-
-    for unit in units:
-        has_overlap = False
-
-        for res in active_reservations:
-            if res.inventory_unit_id == unit.id:
-                if source_reservation and source_reservation.id == res.id:
-                    continue
-                r_start = to_utc(res.pickup_at or res.created_at)
-                r_end = to_utc(calculate_planned_end_at(r_start, res.duration_type, res.duration_value))
-                if max(d_start, r_start) < min(d_end, r_end):
-                    has_overlap = True
-                    break
-        
-        if has_overlap:
-            continue
-
-        for rent in active_rentals:
-            if rent.inventory_unit_id == unit.id:
-                r_start = to_utc(rent.starts_at or rent.created_at)
-                if rent.status == RentalStatus.COMPLETED:
-                    if not rent.actual_end_at:
-                        continue
-                    # Если inventory уже AVAILABLE (оператор подтвердил),
-                    # аренда не блокирует новые бронирования.
-                    if unit.status == InventoryStatus.AVAILABLE:
-                        continue
-                    r_end = to_utc(rent.actual_end_at) + timedelta(hours=24)
-                else:
-                    r_end = to_utc(rent.planned_end_at)
-                    if rent.status in AWAITING_PICKUP_RENTAL_STATUSES:
-                        # Вещь отложена в ячейке под эту выдачу: раньше неё
-                        # её никому не отдать, даже если даты до неё свободны.
-                        r_start = min(r_start, now)
-                    elif is_unit_on_hands(unit):
-                        # Возврат просрочен, вещи в постамате всё ещё нет —
-                        # бронь «на сегодня» ждала бы её впустую.
-                        r_end = max(r_end, now)
-                if max(d_start, r_start) < min(d_end, r_end):
-                    has_overlap = True
-                    break
-        
-        if not has_overlap:
-            return unit
-
-    return None
 
 
 async def _ensure_no_active_reservation(
@@ -359,7 +278,7 @@ async def create_reservation(
             db,
             payload.startAt,
         )
-        d_start = ensure_utc(payload.startAt) if payload.startAt is not None else now
+        d_start = max(now, ensure_utc(payload.startAt)) if payload.startAt is not None else now
         d_end = calculate_planned_end_at(d_start, payload.durationType, payload.durationValue)
 
         unit = await _get_available_inventory_unit(
@@ -369,6 +288,7 @@ async def create_reservation(
             source_reservation=source_reservation,
             desired_start=d_start,
             desired_end=d_end,
+            lock=True,
         )
     except HTTPException:
         raise
@@ -392,7 +312,7 @@ async def create_reservation(
         expires_at=calculate_expires_at(now, payload.pickupWindowMinutes),
         # Дата выдачи: фронт передал в /reservations или confirm. Хранится
         # в UTC. Используется на confirm для инициализации rental.starts_at.
-        pickup_at=ensure_utc(payload.startAt) if payload.startAt is not None else None,
+        pickup_at=d_start if payload.startAt is not None else None,
     )
     if unit.status == InventoryStatus.AVAILABLE:
         unit.status = InventoryStatus.RESERVED
@@ -470,7 +390,7 @@ async def get_reservation(
             await get_handover_blocker(
                 db, reservation, unit, now=datetime.now(timezone.utc)
             )
-        ) is not None
+        ) not in (None, "pickup_scheduled")
 
     return {
         "data": {
@@ -586,6 +506,10 @@ async def confirm_reservation(
     user = await _get_current_user(request, db)
     reservation = await _get_reservation_for_user(reservation_id, user.id, db)
 
+    inventory_unit = await db.get(
+        InventoryUnit, reservation.inventory_unit_id, with_for_update=True, populate_existing=True
+    )
+    await db.refresh(reservation)
     existing_rental = (
         await db.scalars(select(Rental).where(Rental.reservation_id == reservation.id).limit(1))
     ).first()
@@ -653,7 +577,22 @@ async def confirm_reservation(
     # клиента, на проверке после возврата или отложена под чужую выдачу.
     # PIN выдавать некуда, поэтому бронь остаётся оплаченной и ждёт —
     # аренду создаст auto_confirm_paid_reservations, когда вещь освободится.
-    inventory_unit = await db.get(InventoryUnit, reservation.inventory_unit_id)
+    if reservation.pickup_at is None and payload.startAt is not None:
+        starts_at = max(now, ensure_utc(payload.startAt))
+        if inventory_unit is not None:
+            conflicts = await load_booking_conflicts(
+                db, [inventory_unit], now=now, exclude_reservation_id=reservation.id
+            )
+            ends_at = calculate_planned_end_at(
+                starts_at, reservation.duration_type, reservation.duration_value
+            )
+            if any(
+                blocked_from < ends_at and starts_at < blocked_until
+                for blocked_from, blocked_until in conflicts[inventory_unit.id]
+            ):
+                raise HTTPException(status_code=409, detail="PRODUCT_NOT_AVAILABLE")
+        reservation.pickup_at = starts_at
+
     blocker = await get_handover_blocker(db, reservation, inventory_unit, now=now)
     if blocker is not None:
         return await _keep_reservation_waiting(
@@ -674,9 +613,7 @@ async def confirm_reservation(
 
     pickup_pin = generate_pickup_pin()
 
-    # Источник старта аренды: payload.startAt > reservation.pickup_at > now.
-    pickup_at_source = payload.startAt if payload.startAt is not None else reservation.pickup_at
-    starts_at = ensure_utc(pickup_at_source) if pickup_at_source is not None else now
+    starts_at = ensure_utc(reservation.pickup_at) if reservation.pickup_at is not None else now
     waited = starts_at <= now and await waited_for_unit(
         db, reservation, inventory_unit.id
     )
@@ -713,7 +650,7 @@ async def confirm_reservation(
         # starts_at + 24 часа. Так клиент успевает в любое время
         # выбранного дня, и пара лишних часов на буфер.
         pickup_expires_at=calculate_handover_pickup_expires_at(
-            now, starts_at, waited=waited
+            now, starts_at, waited=waited, booked_at=reservation.created_at
         ),
         # Дата выдачи: фронт передал в /reservations или confirm. Хранится
         # в UTC. Используется на /me/rentals/{id}/open-cell для запрета

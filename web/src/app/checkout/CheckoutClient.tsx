@@ -159,10 +159,8 @@ function CheckoutContent() {
     try {
       let currentReservation = reservation;
 
-      // startAt из URL — это YYYY-MM-DD из DateTimeSelector. Переводим в
-      // ISO-8601 (00:00 локального времени), чтобы backend мог запретить
-      // открытие ячейки до этого момента.
-      const startAtISO = startAt ? new Date(`${startAt}T00:00:00`).toISOString() : undefined;
+      // Начало дня выдачи совпадает с московской датой в календаре сервиса.
+      const startAtISO = startAt ? new Date(`${startAt}T00:00:00+03:00`).toISOString() : undefined;
 
       if (!currentReservation) {
         try {
@@ -326,7 +324,7 @@ function CheckoutContent() {
     );
   }
 
-  if (user.verificationStatus !== "approved") {
+  if (!user || user.verificationStatus !== "approved") {
     return (
       <>
         <PageHeader

@@ -16,18 +16,15 @@ from backend.models.reservation import Reservation
 from backend.utils.auth_utils import get_current_client_user
 from backend.utils.esi_client import locker_can_take_bookings
 from backend.utils.featured_product import get_featured_product_state
-from backend.utils.lockers_utils import (
-    aggregate_available_inventory_by_product,
-    fetch_min_price_plans_by_product,
-)
+from backend.utils.lockers_utils import fetch_min_price_plans_by_product
 from backend.utils.products_utils import (
-    aggregate_available_globally,
-    aggregate_available_in_city,
+    CatalogAvailability,
     aggregate_placed_at_locker,
     aggregate_placed_globally,
     aggregate_placed_in_city,
     compute_busy_dates_for_product,
     load_available_lockers_for_product,
+    load_catalog_availability,
     load_media_files_by_ids,
     load_price_plans_for_product,
     load_product_images_with_urls,
@@ -120,13 +117,9 @@ async def _serialize_product_list_payload(
     city_uuid: UUID | None = None,
     locker_uuid: UUID | None = None,
 ) -> dict:
-    if locker_uuid is not None:
-        unit_counts = await aggregate_available_inventory_by_product(db, locker_uuid, None)
-        locker_counts = {pid: 1 for pid, count in unit_counts.items() if count > 0}
-    elif city_uuid is not None:
-        unit_counts, locker_counts = await aggregate_available_in_city(db, city_uuid)
-    else:
-        unit_counts, locker_counts = await aggregate_available_globally(db)
+    availability = await load_catalog_availability(
+        db, [product.id], city_id=city_uuid, locker_id=locker_uuid,
+    )
 
     plans = await fetch_min_price_plans_by_product(db, [product.id])
     media_map = await load_media_files_by_ids(
@@ -147,16 +140,13 @@ async def _serialize_product_list_payload(
     else:
         placed_ids = await aggregate_placed_globally(db)
 
-    unit_count = unit_counts.get(product.id, 0)
-    locker_count = locker_counts.get(product.id, 0)
     is_in_stock = product.id in placed_ids
     payload = serialize_product_list_item(
         product,
         plans.get(product.id),
         cover_url,
         available=is_in_stock,
-        available_locker_count=locker_count,
-        unit_count=unit_count,
+        availability=availability.get(product.id, CatalogAvailability()),
     )
     return resolve_effective_list_item(payload, product_filter)
 
@@ -193,24 +183,6 @@ async def get_products(
         category = await db.get(ProductCategory, category_uuid)
         if not category:
             raise HTTPException(status_code=404, detail="CATEGORY_NOT_FOUND")
-
-    unit_counts: dict[UUID, int] = {}
-    locker_counts: dict[UUID, int] = {}
-
-    try:
-        if locker_uuid is not None:
-            unit_counts = await aggregate_available_inventory_by_product(
-                db, locker_uuid, None
-            )
-            locker_counts = {pid: 1 for pid in unit_counts if unit_counts[pid] > 0}
-        elif city_uuid is not None:
-            unit_counts, locker_counts = await aggregate_available_in_city(db, city_uuid)
-        else:
-            unit_counts, locker_counts = await aggregate_available_globally(db)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail="PRODUCTS_FETCH_FAILED") from exc
 
     conditions = [Product.is_active.is_(True)]
 
@@ -260,6 +232,12 @@ async def get_products(
         raise HTTPException(status_code=500, detail="PRODUCTS_FETCH_FAILED") from exc
 
     product_ids = [p.id for p in rows]
+    try:
+        availability = await load_catalog_availability(
+            db, product_ids, city_id=city_uuid, locker_id=locker_uuid,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail="PRODUCTS_FETCH_FAILED") from exc
     plans = await fetch_min_price_plans_by_product(db, product_ids)
     filters_by_product_id = await load_product_filters_by_product_ids(db, product_ids)
     cover_ids = [p.cover_file_id for p in rows if p.cover_file_id]
@@ -281,22 +259,19 @@ async def get_products(
         cover_url = None
         if p.cover_file_id and p.cover_file_id in media_map:
             cover_url = public_media_url(media_map[p.cover_file_id].file_key)
-        u = unit_counts.get(p.id, 0)
-        lc = locker_counts.get(p.id, 0)
         is_in_stock = p.id in placed_ids
         products_payload.append(
             resolve_effective_list_item(
-            serialize_product_list_item(
-                p,
-                plan,
-                cover_url,
-                available=is_in_stock,
-                available_locker_count=lc,
-                unit_count=u,
-                category_name=category_map.get(p.category_id),
-            ),
-            product_filter,
-        )
+                serialize_product_list_item(
+                    p,
+                    plan,
+                    cover_url,
+                    available=is_in_stock,
+                    availability=availability.get(p.id, CatalogAvailability()),
+                    category_name=category_map.get(p.category_id),
+                ),
+                product_filter,
+            )
         )
 
     # Сортировка: доступные товары сверху, недоступные — внизу.

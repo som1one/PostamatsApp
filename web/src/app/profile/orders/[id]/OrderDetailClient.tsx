@@ -847,6 +847,9 @@ function OrderDetailContent({ id }: { id: string }) {
   }
 
   const isReservation = order.type === "reservation";
+  const isPickupScheduled = order.type === "reservation" && Boolean(
+    order.data.pickupAt && new Date(order.data.pickupAt).getTime() > nowMs,
+  );
   const productName = isReservation
     ? order.detail?.product?.name || order.data.product.name || "Товар"
     : order.data.product.name || "Товар";
@@ -962,7 +965,9 @@ function OrderDetailContent({ id }: { id: string }) {
                         <div>
                           <strong>Оплата подтверждена</strong>
                           <span>
-                            {order.data.waitingForUnit
+                            {isPickupScheduled && pickupLabel
+                              ? `Получение запланировано на ${pickupLabel}. PIN-код появится в день выдачи.`
+                              : order.data.waitingForUnit
                               ? pickupLabel && pickupLabel !== "сегодня"
                                 ? `Получение запланировано на ${pickupLabel}. PIN-код появится, когда вещь вернётся в постамат.`
                                 : "PIN-код появится, как только вещь вернётся в постамат."
@@ -1148,6 +1153,7 @@ function OrderDetailContent({ id }: { id: string }) {
             {/* Continue to pickup: paid reservation not yet converted into a rental */}
             {isReservation &&
             order.data.status === "payment_authorized" &&
+            !isPickupScheduled &&
             order.data.waitingForUnit ? (
               <p className="muted detail-actions-hint">
                 Оплата прошла. Вещь сейчас у другого клиента или на проверке после
@@ -1158,6 +1164,7 @@ function OrderDetailContent({ id }: { id: string }) {
             ) : null}
             {isReservation &&
             order.data.status === "payment_authorized" &&
+            !isPickupScheduled &&
             !order.data.waitingForUnit ? (
               <>
                 <p className="muted detail-actions-hint">

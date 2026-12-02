@@ -14,11 +14,12 @@ PAYMENT_AUTHORIZED, и её дожимает ``auto_confirm_paid_reservations``.
 from datetime import datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.models.enums import (
     InventoryStatus,
+    LockerCellStatus,
     RentalEventSource,
     RentalStatus,
     ReservationStatus,
@@ -31,7 +32,12 @@ from backend.models.reservation import Reservation
 from backend.models.user import User
 from backend.utils.lockers_utils import LOCKER_CELL_STATUSES_BLOCKING_AVAILABILITY
 from backend.utils.products_utils import PLACED_INVENTORY_STATUSES
-from backend.utils.reservation_utils import calculate_pickup_expires_at, ensure_utc
+from backend.utils.reservation_utils import (
+    calculate_paid_reservation_expires_at,
+    calculate_pickup_expires_at,
+    calculate_planned_end_at,
+    ensure_utc,
+)
 
 ACTIVE_RESERVATION_STATUSES = (
     ReservationStatus.CREATED,
@@ -82,52 +88,120 @@ def is_unit_on_hands(unit: InventoryUnit) -> bool:
     return unit.locker_cell_id is None and unit.status in ON_HANDS_UNIT_STATUSES
 
 
-async def load_bookable_units(
-    db: AsyncSession,
-    *,
-    locker_id: UUID | None,
-    product_id: UUID,
-) -> list[InventoryUnit]:
-    """Единицы товара, закреплённые за постаматом.
-
-    Это и те, что лежат в его ячейках, и те, что выданы из него и ещё не
-    вернулись: ``locker_cell_id`` обнуляется при заборе, поэтому вторые
-    находим через незавершённую аренду. Свободны ли они на нужные даты —
-    решает вызывающий.
-    """
+def bookable_unit_locations():
+    """Единица и её постамат в ячейке или по незавершённой аренде."""
     in_cell_stmt = (
         select(InventoryUnit)
         .join(LockerCell, InventoryUnit.locker_cell_id == LockerCell.id)
         .where(
-            InventoryUnit.product_id == product_id,
             InventoryUnit.status.in_(BOOKABLE_IN_CELL_STATUSES),
             LockerCell.status.not_in(LOCKER_CELL_STATUSES_BLOCKING_AVAILABILITY),
+            LockerCell.status.not_in((LockerCellStatus.FAULT, LockerCellStatus.DISABLED)),
         )
-        .order_by(InventoryUnit.created_at.asc())
     )
-    if locker_id is not None:
-        in_cell_stmt = in_cell_stmt.where(LockerCell.locker_id == locker_id)
-    units = list((await db.scalars(in_cell_stmt)).all())
-
     on_hands_stmt = (
         select(InventoryUnit)
         .join(Rental, Rental.inventory_unit_id == InventoryUnit.id)
         .where(
             Rental.status.in_(UNFINISHED_RENTAL_STATUSES),
-            InventoryUnit.product_id == product_id,
             InventoryUnit.locker_cell_id.is_(None),
             InventoryUnit.status.in_(ON_HANDS_UNIT_STATUSES),
         )
-        .order_by(InventoryUnit.created_at.asc())
     )
-    if locker_id is not None:
-        on_hands_stmt = on_hands_stmt.where(Rental.pickup_locker_id == locker_id)
-    seen = {unit.id for unit in units}
-    for unit in (await db.scalars(on_hands_stmt)).all():
-        if unit.id not in seen:
-            seen.add(unit.id)
-            units.append(unit)
-    return units
+    return (in_cell_stmt, LockerCell.locker_id), (on_hands_stmt, Rental.pickup_locker_id)
+
+
+async def load_bookable_units(
+    db: AsyncSession,
+    *,
+    locker_id: UUID | None,
+    product_id: UUID,
+    lock: bool = False,
+) -> list[InventoryUnit]:
+    async def load_units(locked_ids: list[UUID] | None = None) -> dict[UUID, InventoryUnit]:
+        units = {}
+        for stmt, location in bookable_unit_locations():
+            stmt = stmt.where(InventoryUnit.product_id == product_id)
+            if locker_id is not None:
+                stmt = stmt.where(location == locker_id)
+            if locked_ids is not None:
+                stmt = stmt.where(InventoryUnit.id.in_(locked_ids)).execution_options(populate_existing=True)
+            for unit in await db.scalars(stmt.order_by(InventoryUnit.created_at)):
+                units.setdefault(unit.id, unit)
+        return units
+
+    units = await load_units()
+    if lock and units:
+        # Все оформления блокируют экземпляры в одном порядке и проверяют
+        # пересечения после блокировки, включая свежие брони других клиентов.
+        await db.scalars(
+            select(InventoryUnit.id)
+            .where(InventoryUnit.id.in_(units))
+            .order_by(InventoryUnit.id)
+            .with_for_update()
+        )
+        # За время ожидания блокировки вещь могла сменить статус или ячейку.
+        units = await load_units(list(units))
+    return list(units.values())
+
+
+async def load_booking_conflicts(
+    db: AsyncSession,
+    units: list[InventoryUnit],
+    *,
+    now: datetime,
+    exclude_reservation_id: UUID | None = None,
+) -> dict[UUID, list[tuple[datetime, datetime]]]:
+    """Интервалы, пересечение с которыми запрещает новую бронь."""
+    by_id = {unit.id: unit for unit in units}
+    conflicts: dict[UUID, list[tuple[datetime, datetime]]] = {unit_id: [] for unit_id in by_id}
+    if not by_id:
+        return conflicts
+
+    reservations = await db.scalars(
+        select(Reservation).where(
+            Reservation.inventory_unit_id.in_(by_id),
+            Reservation.status.in_(ACTIVE_RESERVATION_STATUSES),
+            or_(Reservation.expires_at > now, Reservation.status == ReservationStatus.PAYMENT_AUTHORIZED),
+        )
+    )
+    for reservation in reservations:
+        if reservation.id == exclude_reservation_id:
+            continue
+        if reservation.status == ReservationStatus.PAYMENT_AUTHORIZED:
+            if calculate_paid_reservation_expires_at(reservation) <= now:
+                continue
+        start = ensure_utc(reservation.pickup_at or reservation.created_at)
+        end = calculate_planned_end_at(start, reservation.duration_type, reservation.duration_value)
+        conflicts[reservation.inventory_unit_id].append((start, end))
+
+    rentals = await db.scalars(
+        select(Rental).where(
+            Rental.inventory_unit_id.in_(by_id),
+            or_(
+                Rental.status.in_(UNFINISHED_RENTAL_STATUSES),
+                and_(Rental.status == RentalStatus.COMPLETED, Rental.actual_end_at >= now - timedelta(days=2)),
+            ),
+        )
+    )
+    for rental in rentals:
+        if exclude_reservation_id is not None and rental.reservation_id == exclude_reservation_id:
+            continue
+        unit = by_id[rental.inventory_unit_id]
+        start = ensure_utc(rental.starts_at or rental.created_at)
+        end = ensure_utc(rental.planned_end_at)
+        if rental.status == RentalStatus.COMPLETED:
+            if unit.status == InventoryStatus.AVAILABLE:
+                continue
+            end = ensure_utc(rental.actual_end_at) + timedelta(hours=24)
+        elif rental.status in AWAITING_PICKUP_RENTAL_STATUSES:
+            start = min(start, now)
+            if rental.pickup_expires_at is not None:
+                end = max(end, ensure_utc(rental.pickup_expires_at))
+        elif is_unit_on_hands(unit):
+            end = max(end, now)
+        conflicts[unit.id].append((start, end))
+    return conflicts
 
 
 def _queue_key(reservation: Reservation) -> tuple[datetime, datetime, str]:
@@ -156,7 +230,11 @@ async def _is_unit_held_for_pickup(
             continue
         # Аренда, чей срок целиком в прошлом, — мусор из старых данных, а не
         # живая выдача: шедулер такие уже не трогает, и ждать её незачем.
-        if ensure_utc(rental.planned_end_at) > now:
+        release_at = max(
+            ensure_utc(rental.planned_end_at),
+            ensure_utc(rental.pickup_expires_at or rental.planned_end_at),
+        )
+        if release_at > now:
             return True
     return False
 
@@ -185,6 +263,8 @@ async def get_handover_blocker(
         db, unit.id, now=now, ignore_reservation_id=reservation.id
     ):
         return "unit_held"
+    if reservation.pickup_at is not None and ensure_utc(reservation.pickup_at) > now:
+        return "pickup_scheduled"
 
     # Очередь: вещь уходит тому, чья выдача раньше. Иначе бронь на более
     # позднюю дату заняла бы ячейку первой, и ранняя её бы не дождалась.
@@ -264,12 +344,13 @@ def calculate_handover_pickup_expires_at(
     starts_at: datetime,
     *,
     waited: bool,
+    booked_at: datetime,
 ) -> datetime:
     """Дедлайн забора для аренды, созданной из брони."""
     if starts_at > now:
         return starts_at + timedelta(hours=24)
     standard = calculate_pickup_expires_at(now)
-    if waited:
+    if waited or ensure_utc(booked_at) < starts_at:
         # Клиент бронировал день заранее, а вещь освободилась уже в этот
         # день. За ним остаётся весь день выдачи, а не три часа с момента,
         # о котором он не знал.

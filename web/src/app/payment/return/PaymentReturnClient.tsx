@@ -23,7 +23,7 @@ import {
   type PendingCheckout,
   readPendingCheckout,
 } from "@/shared/checkout/pending";
-import { formatDateTime, formatMoney } from "@/shared/format";
+import { formatDate, formatDateTime, formatMoney } from "@/shared/format";
 import { useAuth } from "@/shared/auth/auth-context";
 
 const DEV_PAYMENT_BYPASS_ENABLED =
@@ -215,17 +215,19 @@ function PaymentReturnContent() {
   }
 
   if (waitingForUnit) {
+    const pickupAt = reservation?.pickupAt;
+    const scheduledPickup = pickupAt && new Date(pickupAt).getTime() > Date.now();
     return (
       <>
         <PageHeader
           eyebrow="Оплата"
           title="Бронь оплачена"
-          subtitle="Вещь пока занята — PIN-код появится в заказе, как только она вернётся в постамат."
+          subtitle={scheduledPickup ? `Получение запланировано на ${formatDate(pickupAt)}.` : "Вещь пока занята. PIN-код появится в заказе, как только она будет готова к выдаче."}
         />
         <EmptyState
           icon={<PackageCheck size={34} />}
-          title="Ждём, когда вещь освободится"
-          text="Сейчас она у другого клиента или на проверке после возврата. PIN-код выдадим автоматически — загляните в заказ в день получения. Если вещь не успеет освободиться, бронь отменится, а деньги вернутся."
+          title={scheduledPickup ? "PIN-код появится в день получения" : "Ждём, когда вещь будет готова к выдаче"}
+          text={scheduledPickup ? "Откройте заказ в день получения. Там появится PIN-код, когда постамат будет готов выдать вещь." : "PIN-код появится в заказе автоматически. Если вещь не успеет освободиться, бронь отменится, а деньги вернутся."}
           action={
             <div className="empty-state-actions">
               <Link
