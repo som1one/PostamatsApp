@@ -68,7 +68,7 @@ def _fresh_pin(old_pin: str | None) -> str:
             return pin
 
 
-async def _replace_pin(db: AsyncSession, rental: Rental) -> str:
+async def replace_pickup_pin(db: AsyncSession, rental: Rental) -> str:
     unit = await db.get(InventoryUnit, rental.inventory_unit_id)
     if unit is None or unit.locker_cell_id is None:
         return "skipped:item_not_in_cell"
@@ -120,7 +120,7 @@ async def reset_pin_after_pickup_cancel(db: AsyncSession, rental: Rental) -> str
     rental_id = rental.id
     status = rental.status
     try:
-        outcome = await _replace_pin(db, rental)
+        outcome = await replace_pickup_pin(db, rental)
     except Exception as exc:
         await db.rollback()
         logger.warning("Failed to reset pickup PIN for cancelled rental %s: %s", rental_id, exc)

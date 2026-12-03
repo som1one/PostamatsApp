@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -11,6 +11,8 @@ from backend.models.condition_report import ConditionReport
 from backend.models.enums import (
     InventoryStatus,
     LockerCellStatus,
+    PaymentStatus,
+    PaymentType,
     RentalEventSource,
     RentalStatus,
     ReservationStatus,
@@ -33,10 +35,12 @@ from backend.utils.lockers_utils import price_plan_to_minor_units
 from backend.utils.payment_flow import release_reservation_payment
 from backend.utils.rental_cancellation import (
     release_unit_kept_in_cell,
+    replace_pickup_pin,
     reset_pin_after_pickup_cancel,
 )
 from backend.utils.rental_serialization import rental_is_overdue, serialize_rental_detail
-from backend.utils.reservation_utils import ensure_utc
+from backend.utils.esi_client import EsiOpenError, EsiDiscoveryError, fetch_machine_snapshot
+from backend.utils.reservation_utils import calculate_paid_reservation_expires_at, ensure_utc
 from backend.utils.return_photos import (
     load_latest_returned_rentals,
     load_return_report_views,
@@ -423,6 +427,95 @@ async def get_rental(
     return {"data": detail}
 
 
+@router.post("/{rental_id}/defer-pickup")
+async def defer_future_pickup(rental_id: str, request: Request, db: AsyncSession = Depends(get_db)):
+    admin, _ = await get_current_admin(request, db)
+    rental = await db.get(Rental, _parse_rental_id(rental_id))
+    if rental is None:
+        raise HTTPException(404, "RENTAL_NOT_FOUND")
+    await ensure_rental_in_scope(db, franchise_city_ids(admin), rental)
+    unit = await db.get(InventoryUnit, rental.inventory_unit_id, with_for_update=True)
+    await db.refresh(rental, with_for_update=True)
+    if rental.status == RentalStatus.SCHEDULED:
+        return {"data": {"status": rental.status.value}}
+    now = datetime.now(timezone.utc)
+    if (
+        rental.status != RentalStatus.PICKUP_READY
+        or not rental.pickup_pin
+        or rental.starts_at is None
+        or ensure_utc(rental.starts_at) <= now + timedelta(hours=1)
+        or unit is None
+        or unit.status != InventoryStatus.RESERVED
+        or unit.locker_cell_id is None
+        or rental.reservation_id is None
+    ):
+        raise HTTPException(409, "Отложить можно только предстоящую выдачу вещи в ячейке.")
+    booking = await db.get(Reservation, rental.reservation_id, with_for_update=True)
+    if (
+        booking is None
+        or booking.status != ReservationStatus.CONFIRMED
+        or booking.pickup_at is None
+        or ensure_utc(booking.pickup_at) != ensure_utc(rental.starts_at)
+        or booking.inventory_unit_id != unit.id
+        or booking.locker_id != rental.pickup_locker_id
+        or booking.user_id != rental.user_id
+    ):
+        raise HTTPException(409, "Данные аренды и брони расходятся.")
+    paid = await db.scalar(
+        select(Payment.id).where(
+            Payment.reservation_id == booking.id,
+            Payment.user_id == rental.user_id,
+            Payment.type == PaymentType.PREAUTH,
+            Payment.status.in_((PaymentStatus.CAPTURED, PaymentStatus.AUTHORIZED)),
+        ).limit(1)
+    )
+    if paid is None:
+        raise HTTPException(409, "Не найдена оплата этой брони.")
+    cell = await db.get(LockerCell, unit.locker_cell_id, with_for_update=True)
+    if (
+        cell is None
+        or cell.locker_id != booking.locker_id
+        or cell.status not in (LockerCellStatus.OCCUPIED, LockerCellStatus.RESERVED)
+    ):
+        raise HTTPException(409, "Проверьте размещение вещи в ячейке.")
+    if cell.last_opened_at and ensure_utc(cell.last_opened_at) >= ensure_utc(rental.created_at):
+        raise HTTPException(409, "После выдачи кода ячейку открывали. Проверьте наличие вещи.")
+    locker = await db.get(LockerLocation, cell.locker_id)
+    if not locker or locker.external_provider != "esi" or not locker.external_locker_id:
+        raise HTTPException(409, "Постамат не подключён к ESI.")
+    try:
+        snapshot = await fetch_machine_snapshot(locker.external_locker_id)
+        remote_cell = (snapshot or {}).get("cells", {}).get(str(cell.external_cell_id), {})
+        state = str(remote_cell.get("state") or "").strip().lower()
+        if remote_cell.get("open") not in (False, 0) or state not in ("occupied", "assigned"):
+            raise HTTPException(409, "Постамат не подтвердил закрытую занятую ячейку.")
+        outcome = await replace_pickup_pin(db, rental)
+        if outcome != "replaced":
+            raise HTTPException(409, "Ячейка задействована в другой операции.")
+    except (EsiOpenError, EsiDiscoveryError) as exc:
+        raise HTTPException(502, "Не удалось подтвердить смену кода в постамате.") from exc
+
+    rental.pickup_pin = None
+    rental.status = RentalStatus.SCHEDULED
+    booking.status = ReservationStatus.PAYMENT_AUTHORIZED
+    booking.expires_at = calculate_paid_reservation_expires_at(booking)
+    cell.status = LockerCellStatus.OCCUPIED
+    db.add(RentalEvent(
+        rental_id=rental.id,
+        event_type="pickup_deferred",
+        from_status=RentalStatus.PICKUP_READY,
+        to_status=RentalStatus.SCHEDULED,
+        source=RentalEventSource.ADMIN,
+    ))
+    record_admin_audit(
+        db, admin_account_id=admin.id, action="rental.defer_pickup", request=request,
+        resource_type="rental", resource_id=rental.id,
+        payload={"reservationId": str(booking.id), "pickupAt": booking.pickup_at.isoformat()},
+    )
+    await db.commit()
+    return {"data": {"status": rental.status.value}}
+
+
 @router.post("/{rental_id}/cancel")
 async def cancel_rental(
     rental_id: str,
@@ -545,7 +638,7 @@ async def restore_rental(
         .where(
             Rental.inventory_unit_id == unit.id,
             Rental.id != rid,
-            Rental.status.not_in((RentalStatus.COMPLETED, RentalStatus.CANCELLED)),
+            Rental.status.not_in((RentalStatus.COMPLETED, RentalStatus.CANCELLED, RentalStatus.SCHEDULED)),
         )
         .limit(1)
     )
@@ -613,7 +706,7 @@ async def force_complete_rental(
     if rental is None:
         raise HTTPException(status_code=404, detail="RENTAL_NOT_FOUND")
     await ensure_rental_in_scope(db, franchise_city_ids(admin), rental)
-    if rental.status in (RentalStatus.COMPLETED, RentalStatus.CANCELLED):
+    if rental.status in (RentalStatus.COMPLETED, RentalStatus.CANCELLED, RentalStatus.SCHEDULED):
         raise HTTPException(status_code=409, detail="RENTAL_NOT_FORCE_COMPLETABLE")
 
     prev = rental.status

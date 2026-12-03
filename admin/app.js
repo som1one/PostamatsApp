@@ -445,6 +445,7 @@ function renderStatusPill(status) {
     failed: "\u041e\u0448\u0438\u0431\u043a\u0430",
     completed: "\u0417\u0430\u0432\u0435\u0440\u0448\u0435\u043d",
     return_in_progress: "\u0412\u043e\u0437\u0432\u0440\u0430\u0442",
+    scheduled: "Выдача в день брони",
     pickup_ready: "\u041a \u0432\u044b\u0434\u0430\u0447\u0435",
     pickup_opened: "\u0412\u044b\u0434\u0430\u0447\u0430",
     overdue: "\u041f\u0440\u043e\u0441\u0440\u043e\u0447\u0435\u043d",
@@ -2951,7 +2952,7 @@ function rentalIsDeletable(status) {
 
 function rentalCanCancel(status) {
   const s = String(status || "");
-  return s !== "completed" && s !== "cancelled";
+  return s !== "completed" && s !== "cancelled" && s !== "scheduled";
 }
 
 // «Снять» — только пока вещь в ячейке и её не забирали: бэкенд вернёт
@@ -3251,6 +3252,7 @@ function renderRentalDetailModal() {
   const inv = d.inventoryUnit;
   const term = rentalIsTerminalForDetailActions(r.status);
   const canTakeBack = rentalCanBeTakenBack(r.status);
+  const canDeferPickup = canTakeBack && d.reservation && Date.parse(r.startsAt) > Date.now() + 3600000;
   const canDeleteRecord = rentalIsDeletable(r.status);
 
   const eventsRows = (r.events || [])
@@ -3277,6 +3279,7 @@ function renderRentalDetailModal() {
           : "Снять нельзя: ячейку уже открывали или вещь у клиента. "
       }Принудительно завершить — закрыть как успешный возврат (без вебхука).</p>
       <div class="user-detail-action-row">
+        ${canDeferPickup ? `<button type="button" class="ghost-button" data-rental-detail-defer>Отложить выдачу до начала брони</button>` : ""}
         ${canTakeBack ? `<button type="button" class="ghost-button" data-rental-detail-cancel>Снять аренду</button>` : ""}
         ${r.status === "incident" ? `<button type="button" class="ghost-button" data-rental-detail-restore>Вернуть в аренду</button>` : ""}
         <button type="button" class="table-danger-button" data-rental-detail-force-complete>Форс-мажор: завершить</button>
@@ -3579,7 +3582,7 @@ async function handleRentalDetailClick(event) {
   }
 
   const btn = root.closest(
-    "[data-rental-detail-cancel], [data-rental-detail-restore], [data-rental-detail-force-complete], [data-rental-detail-delete], [data-return-confirm-ready]",
+    "[data-rental-detail-defer], [data-rental-detail-cancel], [data-rental-detail-restore], [data-rental-detail-force-complete], [data-rental-detail-delete], [data-return-confirm-ready]",
   );
   if (!btn) {
     return;
@@ -3594,7 +3597,11 @@ async function handleRentalDetailClick(event) {
   rentalDetailActionBusy = true;
   btn.disabled = true;
   try {
-    if (btn.hasAttribute("data-rental-detail-cancel")) {
+    if (btn.hasAttribute("data-rental-detail-defer")) {
+      await authorizedRequest(`/api/admin/rentals/${safeId}/defer-pickup`, { method: "POST" });
+      showToast("success", "Выдача отложена до начала оплаченной брони.");
+      await reloadRentalsContext();
+    } else if (btn.hasAttribute("data-rental-detail-cancel")) {
       if (
         !window.confirm(
           "Снять аренду? Клиенту вернутся деньги, PIN ячейки сменится, вещь останется в ячейке и снова станет доступна.",

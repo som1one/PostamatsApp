@@ -729,7 +729,8 @@ async def list_my_rentals(
 ):
     user = await get_current_client_user(request, db)
 
-    filters = [Rental.user_id == user.id]
+    # Пока выдача ждёт, в личном кабинете видна исходная оплаченная бронь.
+    filters = [Rental.user_id == user.id, Rental.status != RentalStatus.SCHEDULED]
     if status is not None and status != "":
         group = _RENTAL_STATUS_GROUPS.get(status)
         if group is None:

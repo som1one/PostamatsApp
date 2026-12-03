@@ -14,6 +14,7 @@ import os
 import unittest
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
@@ -37,7 +38,10 @@ from backend.core.database import Base, SessionLocal, engine, get_db  # noqa: E4
 from backend.core.settings import settings  # noqa: E402
 from backend.models.city import City  # noqa: E402
 from backend.models.enums import (  # noqa: E402
+    AdminRole,
     InventoryStatus,
+    PaymentStatus,
+    PaymentType,
     LockerCellStatus,
     LockerStatus,
     RentalStatus,
@@ -48,6 +52,7 @@ from backend.models.inventory_unit import InventoryUnit  # noqa: E402
 from backend.models.locker_cell import LockerCell  # noqa: E402
 from backend.models.locker_location import LockerLocation  # noqa: E402
 from backend.models.price_plan import PricePlan  # noqa: E402
+from backend.models.payment import Payment  # noqa: E402
 from backend.models.product import Product  # noqa: E402
 from backend.models.product_category import ProductCategory  # noqa: E402
 from backend.models.rental import Rental  # noqa: E402
@@ -55,7 +60,7 @@ from backend.models.rental_event import RentalEvent  # noqa: E402
 from backend.models.reservation import Reservation  # noqa: E402
 from backend.models.user import User  # noqa: E402
 from backend.routers.reservation import _get_available_inventory_unit  # noqa: E402
-from backend.utils.esi_client import reserve_cell_with_pin  # noqa: E402
+from backend.utils.esi_client import EsiOpenError, reserve_cell_with_pin  # noqa: E402
 from backend.utils.products_utils import (  # noqa: E402
     compute_busy_dates_for_product,
     load_available_lockers_for_product,
@@ -424,6 +429,82 @@ class ReservationHandoverTests(unittest.IsolatedAsyncioTestCase):
             card = response.json()["data"]["products"][0]
             self.assertEqual((card["availableLockerCount"], card["availableUnitCount"]), (0, 0))
             self.assertEqual(card["nextAvailableDate"], "2026-12-06")
+
+    async def test_defer_issued_pickup_preserves_paid_order_and_opens_earlier_rental(self):
+        pickup = _msk_midnight(2)
+        now = datetime.now(timezone.utc)
+        await self._seed_unit_in_cell(InventoryStatus.RESERVED)
+        booking_id = await self._seed_paid_reservation(user_id=self.holder_id, pickup_at=pickup)
+        rental_id, payment_id, overdue_unit_id = uuid4(), uuid4(), uuid4()
+        async with SessionLocal() as db:
+            booking = await db.get(Reservation, booking_id)
+            booking.status = ReservationStatus.CONFIRMED
+            db.add_all([
+                Rental(id=rental_id, user_id=self.holder_id, inventory_unit_id=self.unit_id,
+                       reservation_id=booking_id, pickup_locker_id=self.locker_id,
+                       status=RentalStatus.PICKUP_READY, pickup_pin="1234", starts_at=pickup,
+                       pickup_expires_at=pickup + timedelta(days=1), planned_end_at=pickup + timedelta(days=1)),
+                Payment(id=payment_id, user_id=self.holder_id, reservation_id=booking_id, provider="test",
+                        type=PaymentType.PREAUTH, amount=100, status=PaymentStatus.CAPTURED),
+                InventoryUnit(id=overdue_unit_id, product_id=self.product_id, status=InventoryStatus.RENTED),
+                Rental(user_id=self.holder_id, inventory_unit_id=overdue_unit_id, pickup_locker_id=self.locker_id,
+                       status=RentalStatus.OVERDUE, starts_at=now-timedelta(days=5),
+                       planned_end_at=now-timedelta(days=4)),
+            ])
+            await db.commit()
+        endpoint = f"/api/admin/rentals/{rental_id}/defer-pickup"
+        with (
+            patch("backend.routers.admin.rentals.get_current_admin", new_callable=AsyncMock) as admin,
+            patch("backend.routers.admin.rentals.fetch_machine_snapshot", new_callable=AsyncMock) as snapshot,
+            patch("backend.utils.rental_cancellation.sync_cell_state", new_callable=AsyncMock) as rotate,
+        ):
+            admin.return_value = (SimpleNamespace(id=uuid4(), role=AdminRole.SUPER_ADMIN), None)
+            snapshot.return_value = {"cells": {"A1": {"open": True, "state": "assigned"}}}
+            response = await self.client.post(endpoint)
+            self.assertEqual(response.status_code, 409, response.text)
+            rotate.assert_not_awaited()
+            snapshot.return_value["cells"]["A1"]["open"] = False
+            rotate.side_effect = EsiOpenError("ESI_SET_CELL_FAILED")
+            response = await self.client.post(endpoint)
+            self.assertEqual(response.status_code, 502, response.text)
+            async with SessionLocal() as db:
+                self.assertEqual((await db.get(Reservation, booking_id)).status, ReservationStatus.CONFIRMED)
+                self.assertEqual((await db.get(Rental, rental_id)).status, RentalStatus.PICKUP_READY)
+            rotate.side_effect = None
+            rotate.reset_mock()
+            for _ in range(2):
+                response = await self.client.post(endpoint)
+                self.assertEqual(response.status_code, 200, response.text)
+            rotate.assert_awaited_once()
+            self.assertNotEqual(rotate.await_args.kwargs["pin"], "1234")
+
+        async with SessionLocal() as db:
+            paid = await db.get(Payment, payment_id)
+            self.assertEqual((paid.reservation_id, paid.status, paid.amount), (booking_id, PaymentStatus.CAPTURED, 100))
+            self.assertIsNone((await db.get(Rental, rental_id)).pickup_pin)
+        auth = await self._login_customer()
+        card = (await self.client.get("/products")).json()["data"]["products"][0]
+        self.assertEqual(card["availableUnitCount"], 1)
+        busy = (await self.client.get(f"/products/{self.product_id}/busy-dates")).json()["data"]["busyDates"]
+        self.assertEqual(busy, [pickup.astimezone(MSK).date().isoformat()])
+        payload = {"productId": str(self.product_id), "lockerId": str(self.locker_id), "durationType": "day"}
+        response = await self.client.post("/reservations", headers=auth, json={**payload, "durationValue": 1, "startAt": pickup.isoformat()})
+        self.assertEqual(response.status_code, 409, response.text)
+        response = await self.client.post("/reservations", headers=auth, json={**payload, "durationValue": 1})
+        self.assertEqual(response.status_code, 200, response.text)
+        earlier_id = response.json()["data"]["reservation"]["id"]
+        response = await self.client.post(f"/reservations/{earlier_id}/confirm", headers=auth, json={})
+        self.assertEqual(response.status_code, 200, response.text)
+        early_rental_id = UUID(response.json()["data"]["rental"]["id"])
+        await self._return_unit_to_cell(early_rental_id)
+        await self._set_unit_status(InventoryStatus.AVAILABLE)
+        await auto_confirm_paid_reservations(now=pickup - timedelta(seconds=1))
+        self.assertEqual((await self._get_rental_for(booking_id)).status, RentalStatus.SCHEDULED)
+        await auto_confirm_paid_reservations(now=pickup)
+        ready = await self._get_rental_for(booking_id)
+        self.assertEqual((ready.id, ready.status, _utc(ready.planned_end_at)),
+                         (rental_id, RentalStatus.PICKUP_READY, pickup + timedelta(days=1)))
+        self.assertTrue(ready.pickup_pin)
 
     async def test_catalog_does_not_count_an_overdue_console(self):
         await self._seed_unit_on_hands(planned_end_in=-timedelta(days=1))

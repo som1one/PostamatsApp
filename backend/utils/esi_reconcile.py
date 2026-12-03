@@ -102,7 +102,7 @@ async def _restore_forgotten_pickup_pins(
                     Rental.status.in_(
                         (RentalStatus.PICKUP_READY, RentalStatus.PICKUP_OPENED)
                     ),
-                )
+                ).with_for_update().execution_options(populate_existing=True)
             )
         ).all()
     )

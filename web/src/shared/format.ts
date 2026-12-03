@@ -72,6 +72,7 @@ export function statusLabel(status?: string | null) {
     payment_authorized: "оплата готова",
     confirmed: "подтверждена",
     expired: "истекла",
+    scheduled: "выдача в день брони",
     pickup_ready: "готово к выдаче",
     pickup_opened: "ячейка открыта",
     active: "активна",
