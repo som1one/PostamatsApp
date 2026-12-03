@@ -285,7 +285,8 @@ export async function fetchProduct(productId: string, cityId?: string, reservati
     params.set("reservationId", reservationId);
   }
   const query = params.toString() ? `?${params.toString()}` : "";
-  const payload = await requestJson<{ product: ProductDetail }>(
+  const request = reservationId ? requestWithAuth : requestJson;
+  const payload = await request<{ product: ProductDetail }>(
     `/products/${productId}${query}`,
   );
   return payload.product;
@@ -342,7 +343,8 @@ export async function fetchProductPricing(
   if (startDate) {
     params.set("startDate", startDate);
   }
-  return requestJson<PricingQuote>(
+  const request = reservationId ? requestWithAuth : requestJson;
+  return request<PricingQuote>(
     `/products/${productId}/pricing?${params.toString()}`,
   );
 }
@@ -351,7 +353,7 @@ export async function fetchProductBusyDates(
   productId: string,
   lockerId?: string,
   reservationId?: string,
-): Promise<string[]> {
+): Promise<{ busyDates: string[]; maxRentalDaysByStartDate: Record<string, number> }> {
   const params = new URLSearchParams();
   if (lockerId) {
     params.set("lockerId", lockerId);
@@ -360,10 +362,10 @@ export async function fetchProductBusyDates(
     params.set("reservationId", reservationId);
   }
   const qs = params.toString();
-  const data = await requestJson<{ productId: string; busyDates: string[] }>(
+  const data = await requestJson<{ busyDates: string[]; maxRentalDaysByStartDate?: Record<string, number> }>(
     `/products/${productId}/busy-dates${qs ? `?${qs}` : ""}`,
   );
-  return Array.isArray(data?.busyDates) ? data.busyDates : [];
+  return { busyDates: data.busyDates, maxRentalDaysByStartDate: data.maxRentalDaysByStartDate ?? {} };
 }
 
 export async function createReservationQuote(payload: {

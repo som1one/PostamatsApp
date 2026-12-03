@@ -47,8 +47,10 @@ from backend.utils.esi_client import (
     reserve_cell_with_pin,
 )
 from backend.utils.reservation_handover import (
+    booking_occupied_until,
     prepare_pickup_rental,
     claim_next_booking_notice,
+    find_unit_for_period,
     get_handover_blocker,
     load_booking_conflicts,
     load_bookable_units,
@@ -58,7 +60,6 @@ from backend.utils.reservation_handover import (
 from backend.utils.reservation_utils import (
     calculate_expires_at,
     calculate_paid_reservation_expires_at,
-    calculate_planned_end_at,
     ensure_reservable_user,
     ensure_utc,
     generate_pickup_pin,
@@ -148,20 +149,9 @@ async def _get_available_inventory_unit(
     if desired_start is None or desired_end is None:
         return units[0]
 
-    conflicts = await load_booking_conflicts(
-        db,
-        units,
-        now=datetime.now(timezone.utc),
+    return await find_unit_for_period(
+        db, units, now=datetime.now(timezone.utc), start=ensure_utc(desired_start), end=ensure_utc(desired_end),
         exclude_reservation_id=source_reservation.id if source_reservation is not None else None,
-    )
-    start, end = ensure_utc(desired_start), ensure_utc(desired_end)
-    return next(
-        (
-            unit for unit in units
-            if all(end <= blocked_from or blocked_until <= start
-                   for blocked_from, blocked_until in conflicts[unit.id])
-        ),
-        None,
     )
 
 
@@ -220,7 +210,12 @@ async def create_quote(
     )
 
     try:
-        unit = await _get_available_inventory_unit(payload.lockerId, payload.productId, db)
+        now = datetime.now(timezone.utc)
+        start = max(now, ensure_utc(payload.startAt)) if payload.startAt else now
+        unit = await _get_available_inventory_unit(
+            payload.lockerId, payload.productId, db, desired_start=start,
+            desired_end=booking_occupied_until(start, now, payload.durationType, payload.durationValue),
+        )
     except HTTPException:
         raise
     except Exception as exc:
@@ -279,7 +274,8 @@ async def create_reservation(
             payload.startAt,
         )
         d_start = max(now, ensure_utc(payload.startAt)) if payload.startAt is not None else now
-        d_end = calculate_planned_end_at(d_start, payload.durationType, payload.durationValue)
+        payment_by = calculate_expires_at(now, payload.pickupWindowMinutes)
+        d_end = booking_occupied_until(d_start, now, payload.durationType, payload.durationValue, payment_by=payment_by)
 
         unit = await _get_available_inventory_unit(
             payload.lockerId,
@@ -309,7 +305,7 @@ async def create_reservation(
         duration_value=payload.durationValue,
         quoted_amount=minor_to_major_decimal(quoted_amount_minor),
         preauth_amount=minor_to_major_decimal(quoted_amount_minor),
-        expires_at=calculate_expires_at(now, payload.pickupWindowMinutes),
+        expires_at=payment_by,
         # Дата выдачи: фронт передал в /reservations или confirm. Хранится
         # в UTC. Используется на confirm для инициализации rental.starts_at.
         pickup_at=d_start if payload.startAt is not None else None,
@@ -583,8 +579,8 @@ async def confirm_reservation(
             conflicts = await load_booking_conflicts(
                 db, [inventory_unit], now=now, exclude_reservation_id=reservation.id
             )
-            ends_at = calculate_planned_end_at(
-                starts_at, reservation.duration_type, reservation.duration_value
+            ends_at = booking_occupied_until(
+                starts_at, ensure_utc(reservation.created_at), reservation.duration_type, reservation.duration_value
             )
             if any(
                 blocked_from < ends_at and starts_at < blocked_until

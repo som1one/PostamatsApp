@@ -14,6 +14,7 @@ from backend.utils.auth_utils import ensure_user_not_blocked
 # дни относительно города (Калининград, Владивосток и т.д.), это место
 # заменится на city.timezone.
 LOCAL_DAY_TZ = timezone(timedelta(hours=3), name="Europe/Moscow")
+DEFAULT_PAYMENT_WINDOW_MINUTES = 120
 
 
 def ensure_utc(value: datetime) -> datetime:

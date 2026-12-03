@@ -3,6 +3,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
+from backend.utils.reservation_utils import DEFAULT_PAYMENT_WINDOW_MINUTES
+
 
 class ReservationQuotePayload(BaseModel):
     productId: UUID = Field(..., description="Product UUID")
@@ -21,7 +23,7 @@ class ReservationQuotePayload(BaseModel):
 class CreateReservationPayload(ReservationQuotePayload):
     # Окно жизни брони от создания до оплаты (в минутах). По умолчанию 120.
     # Поле оставлено для обратной совместимости; фронт его больше не передаёт.
-    pickupWindowMinutes: int = Field(120, ge=1, description="Pickup window in minutes")
+    pickupWindowMinutes: int = Field(DEFAULT_PAYMENT_WINDOW_MINUTES, ge=1, description="Pickup window in minutes")
     sourceReservationId: UUID | None = Field(
         None,
         description="Existing reservation UUID when user is rescheduling their own booking",

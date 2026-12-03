@@ -132,7 +132,8 @@ export function ProductDetailClient({ productRef }: { productRef: string }) {
     ? shiftInputDate(preselectedStartDate, 1)
     : tomorrowInputValue());
   const [pricing, setPricing] = useState<PricingQuote | null>(null);
-  const [busyDates, setBusyDates] = useState<string[]>([]);
+  const [calendar, setCalendar] = useState<Awaited<ReturnType<typeof fetchProductBusyDates>> | null>(null);
+  const [calendarError, setCalendarError] = useState(false);
   const [loading, setLoading] = useState(true);
   const [pricingLoading, setPricingLoading] = useState(false);
   const [error, setError] = useState("");
@@ -336,7 +337,10 @@ export function ProductDetailClient({ productRef }: { productRef: string }) {
     );
   }, [product]);
   const startDateTime = date || "";
-  const canCheckout = Boolean(product && rentalDays > 0 && lockerId && date);
+  const canCheckout = Boolean(
+    product && lockerId && calendar && !calendar.busyDates.includes(date) &&
+    rentalDays > 0 && rentalDays <= (calendar.maxRentalDaysByStartDate[date] ?? Infinity)
+  );
   const checkoutHref =
     product && canCheckout
       ? `/checkout?productId=${product.id}&lockerId=${lockerId}&durationType=day&durationValue=${rentalDays}&startAt=${encodeURIComponent(date)}${rescheduleReservationId ? `&reservationId=${encodeURIComponent(rescheduleReservationId)}` : ""}`
@@ -502,22 +506,28 @@ export function ProductDetailClient({ productRef }: { productRef: string }) {
 
   // Занятые даты для календаря: зависят от товара и выбранного постамата.
   useEffect(() => {
-    if (!product) {
-      setBusyDates([]);
-      return;
-    }
+    setCalendar(null);
+    setCalendarError(false);
+    if (!product) return;
     let active = true;
-    fetchProductBusyDates(product.id, lockerId || undefined, rescheduleReservationId || undefined)
-      .then((dates) => {
-        if (active) setBusyDates(dates);
+    const refresh = () => fetchProductBusyDates(product.id, lockerId || undefined, rescheduleReservationId || undefined)
+      .then((data) => {
+        if (active) {
+          setCalendar(data);
+          setCalendarError(false);
+        }
       })
       .catch(() => {
-        // Занятость — вспомогательная подсказка. При ошибке просто не
-        // блокируем даты, чекаут всё равно проверит доступность.
-        if (active) setBusyDates([]);
+        if (active) {
+          setCalendar(null);
+          setCalendarError(true);
+        }
       });
+    void refresh();
+    window.addEventListener("focus", refresh);
     return () => {
       active = false;
+      window.removeEventListener("focus", refresh);
     };
   }, [product, lockerId, rescheduleReservationId]);
 
@@ -525,20 +535,22 @@ export function ProductDetailClient({ productRef }: { productRef: string }) {
   // Переносим выбор на ближайший свободный день, иначе оформление упрётся
   // в отказ на дате, которую человек даже не выбирал.
   useEffect(() => {
-    if (!date || !busyDates.includes(date)) {
-      return;
-    }
-    const busy = new Set(busyDates);
-    for (let offset = 1; offset <= 60; offset += 1) {
+    if (!calendar || !date) return;
+    const minimum = baseDayPlan?.durationValue ?? 1;
+    const canStart = (day: string) => !calendar.busyDates.includes(day) &&
+      (calendar.maxRentalDaysByStartDate[day] ?? Infinity) >= minimum;
+    if (canStart(date)) return;
+    const lastDate = shiftInputDate(todayInputValue(), 29);
+    for (let offset = 1; offset <= 30; offset += 1) {
       const candidate = shiftInputDate(date, offset);
-      if (!busy.has(candidate)) {
-        const dayAfter = shiftInputDate(candidate, 1);
+      if (candidate > lastDate) break;
+      if (canStart(candidate)) {
         setDate(candidate);
-        setEndDate(busy.has(dayAfter) ? candidate : dayAfter);
+        setEndDate(shiftInputDate(candidate, minimum));
         return;
       }
     }
-  }, [busyDates, date]);
+  }, [baseDayPlan, calendar, date]);
 
   return (
     <PageChrome>
@@ -629,8 +641,12 @@ export function ProductDetailClient({ productRef }: { productRef: string }) {
                   totalMinor={rentalTotalMinor}
                   discountPercent={rangeDiscountPercent}
                   currency={baseDayPlan?.currency || "RUB"}
-                  disabledDates={busyDates}
+                  disabledDates={calendar?.busyDates}
+                  disabled={!calendar}
+                  maxRentalDaysByStartDate={calendar?.maxRentalDaysByStartDate}
+                  minimumDays={baseDayPlan?.durationValue ?? 1}
                 />
+                {calendarError && <p role="alert">Не удалось загрузить календарь. Обновите страницу.</p>}
                 {dayPlans.length ? (
                   <>
                     <p className="muted small rental-range-hint">
