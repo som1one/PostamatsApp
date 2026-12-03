@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { ArrowRight, ImageIcon, MapPinned, PackageCheck } from "lucide-react";
 import type { ProductListItem } from "@/shared/api/types";
-import { formatCountRu, formatDate, formatMoney } from "@/shared/format";
+import { formatCountRu, formatMoney } from "@/shared/format";
 import { resolvePublicAssetUrl } from "@/shared/media";
 
 export function ProductCard({ product }: { product: ProductListItem }) {
@@ -47,10 +47,6 @@ export function ProductCard({ product }: { product: ProductListItem }) {
               <PackageCheck size={15} />
               {unitCount} шт.
             </span>
-          </div>
-        ) : nextDate ? (
-          <div className="product-facts">
-            <span>Ближайшая аренда — {formatDate(nextDate)}</span>
           </div>
         ) : null}
         <div className="product-meta">
