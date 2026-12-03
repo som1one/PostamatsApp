@@ -154,6 +154,7 @@ class BonusTransactionType(str, Enum):
 
 
 class RentalStatus(str, Enum):
+    SCHEDULED = "scheduled"
     PICKUP_READY = "pickup_ready"
     PICKUP_OPENED = "pickup_opened"
     ACTIVE = "active"

@@ -255,7 +255,7 @@ async def init_db():
     if engine.dialect.name == "postgresql":
         async with engine.begin() as conn:
             try:
-                from backend.models.enums import AdminRole, InventoryStatus, MediaFileKind
+                from backend.models.enums import AdminRole, InventoryStatus, MediaFileKind, RentalStatus
 
                 await _ensure_postgres_enum_values(
                     conn,
@@ -266,6 +266,11 @@ async def init_db():
                     conn,
                     type_name="inventory_status",
                     enum_cls=InventoryStatus,
+                )
+                await _ensure_postgres_enum_values(
+                    conn,
+                    type_name="rental_status",
+                    enum_cls=RentalStatus,
                 )
                 # Роль `franchise` появилась позже обоих enum-типов роли.
                 for role_type_name in ("admin_account_role", "admin_role"):

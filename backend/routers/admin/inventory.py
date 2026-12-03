@@ -780,7 +780,7 @@ async def confirm_inventory_ready(
         await db.execute(
             select(Rental).where(
                 Rental.inventory_unit_id == unit.id,
-                Rental.status.notin_([RentalStatus.COMPLETED, RentalStatus.CANCELLED])
+                Rental.status.notin_([RentalStatus.COMPLETED, RentalStatus.CANCELLED, RentalStatus.SCHEDULED])
             )
         )
     ).scalars().all()

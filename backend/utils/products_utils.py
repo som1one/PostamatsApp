@@ -466,6 +466,7 @@ async def load_catalog_availability(
     from backend.utils.esi_client import locker_can_take_bookings
     from backend.utils.reservation_handover import (
         HANDOVER_READY_UNIT_STATUSES,
+        UNKNOWN_RETURN,
         bookable_unit_locations,
         load_booking_conflicts,
     )
@@ -542,6 +543,8 @@ async def load_catalog_availability(
             continue
 
         duration = timedelta(days=minimum_days[product_id])
+        if any(end == UNKNOWN_RETURN for _, end in conflicts[unit.id]):
+            continue
         for blocked_from, blocked_until in sorted(conflicts[unit.id]):
             if start + duration <= blocked_from:
                 break
@@ -604,15 +607,16 @@ async def compute_busy_dates_for_product(
     exclude_reservation_id: UUID | None = None,
 ) -> list[str]:
     """Дни, в которые заняты все экземпляры товара в выбранном постамате."""
-    from backend.utils.reservation_handover import load_bookable_units, load_booking_conflicts
+    from backend.utils.reservation_handover import UNKNOWN_RETURN, load_bookable_units, load_booking_conflicts
 
     units = await load_bookable_units(db, locker_id=locker_id, product_id=product_id)
     if not units:
         return []
+    now = datetime.now(timezone.utc)
     conflicts = await load_booking_conflicts(
         db,
         units,
-        now=datetime.now(timezone.utc),
+        now=now,
         exclude_reservation_id=exclude_reservation_id,
     )
     busy_by_unit = []
@@ -622,6 +626,10 @@ async def compute_busy_dates_for_product(
             if end <= start:
                 continue
             start_day = start.astimezone(LOCAL_DAY_TZ).date()
+            if end == UNKNOWN_RETURN:
+                # У просроченной вещи нет дня возврата. Закрываем весь горизонт календаря.
+                today = now.astimezone(LOCAL_DAY_TZ).date()
+                days.update(today + timedelta(days=offset) for offset in range(366))
             last_day = (end - timedelta(microseconds=1)).astimezone(LOCAL_DAY_TZ).date()
             # Дата на границе принадлежит следующей аренде, если предыдущая
             # заканчивается ровно в полночь.

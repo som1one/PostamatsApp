@@ -47,7 +47,7 @@ from backend.utils.esi_client import (
     reserve_cell_with_pin,
 )
 from backend.utils.reservation_handover import (
-    calculate_handover_pickup_expires_at,
+    prepare_pickup_rental,
     claim_next_booking_notice,
     get_handover_blocker,
     load_booking_conflicts,
@@ -513,7 +513,7 @@ async def confirm_reservation(
     existing_rental = (
         await db.scalars(select(Rental).where(Rental.reservation_id == reservation.id).limit(1))
     ).first()
-    if existing_rental is not None:
+    if existing_rental is not None and existing_rental.status != RentalStatus.SCHEDULED:
         return {
             "data": {
                 "rental": {
@@ -638,33 +638,7 @@ async def confirm_reservation(
         # ESI_HTTP_ERROR / ESI_RESERVE_FAILED / прочее — серверная ошибка ESI.
         raise HTTPException(status_code=502, detail=code) from exc
 
-    rental = Rental(
-        user_id=user.id,
-        reservation_id=reservation.id,
-        inventory_unit_id=reservation.inventory_unit_id,
-        pickup_locker_id=reservation.locker_id,
-        pickup_pin=pickup_pin,
-        status=RentalStatus.PICKUP_READY,
-        # Окно забора: либо стандартные 3 часа от сейчас (если starts_at
-        # сейчас или раньше), либо до конца «суток выдачи» — то есть
-        # starts_at + 24 часа. Так клиент успевает в любое время
-        # выбранного дня, и пара лишних часов на буфер.
-        pickup_expires_at=calculate_handover_pickup_expires_at(
-            now, starts_at, waited=waited, booked_at=reservation.created_at
-        ),
-        # Дата выдачи: фронт передал в /reservations или confirm. Хранится
-        # в UTC. Используется на /me/rentals/{id}/open-cell для запрета
-        # открытия раньше времени.
-        starts_at=starts_at,
-        # planned_end_at будет пересчитан при confirm-pickup от фактической
-        # даты забора. Здесь ставим «оптимистичный» дедлайн от выбранной
-        # пользователем даты выдачи, чтобы поле не было NULL.
-        planned_end_at=calculate_planned_end_at(
-            starts_at,
-            reservation.duration_type,
-            reservation.duration_value,
-        ),
-    )
+    rental = prepare_pickup_rental(reservation, existing_rental, pickup_pin, now, starts_at, waited=waited)
     reservation.status = ReservationStatus.CONFIRMED
     reservation.confirmed_at = now
     # Бронь могла дождаться вещи уже после проверки оператором (AVAILABLE):
@@ -678,7 +652,7 @@ async def confirm_reservation(
         rental_event = RentalEvent(
             rental_id=rental.id,
             event_type="reservation_confirmed",
-            from_status=None,
+            from_status=RentalStatus.SCHEDULED if existing_rental is not None else None,
             to_status=RentalStatus.PICKUP_READY,
             source=RentalEventSource.USER,
             payload_json={

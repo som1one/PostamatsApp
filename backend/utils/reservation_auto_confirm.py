@@ -52,13 +52,12 @@ from backend.utils.esi_client import (
     reserve_cell_with_pin,
 )
 from backend.utils.reservation_handover import (
-    calculate_handover_pickup_expires_at,
+    prepare_pickup_rental,
     get_handover_blocker,
     waited_for_unit,
 )
 from backend.utils.reservation_utils import (
     calculate_paid_reservation_expires_at,
-    calculate_planned_end_at,
     ensure_utc,
     generate_pickup_pin,
 )
@@ -140,7 +139,7 @@ async def _confirm_reservation(db, reservation: Reservation, now: datetime) -> N
             select(Rental).where(Rental.reservation_id == reservation.id).limit(1)
         )
     ).first()
-    if existing is not None:
+    if existing is not None and existing.status != RentalStatus.SCHEDULED:
         if reservation.status == ReservationStatus.PAYMENT_AUTHORIZED:
             reservation.status = ReservationStatus.CONFIRMED
             reservation.confirmed_at = now
@@ -184,23 +183,7 @@ async def _confirm_reservation(db, reservation: Reservation, now: datetime) -> N
     waited = starts_at <= now and await waited_for_unit(
         db, reservation, inventory_unit.id
     )
-    rental = Rental(
-        user_id=reservation.user_id,
-        reservation_id=reservation.id,
-        inventory_unit_id=reservation.inventory_unit_id,
-        pickup_locker_id=reservation.locker_id,
-        pickup_pin=pickup_pin,
-        status=RentalStatus.PICKUP_READY,
-        pickup_expires_at=calculate_handover_pickup_expires_at(
-            now, starts_at, waited=waited, booked_at=reservation.created_at
-        ),
-        starts_at=starts_at,
-        planned_end_at=calculate_planned_end_at(
-            starts_at,
-            reservation.duration_type,
-            reservation.duration_value,
-        ),
-    )
+    rental = prepare_pickup_rental(reservation, existing, pickup_pin, now, starts_at, waited=waited)
     reservation.status = ReservationStatus.CONFIRMED
     reservation.confirmed_at = now
     # После проверки оператором вещь числится AVAILABLE — с этого момента
@@ -213,7 +196,7 @@ async def _confirm_reservation(db, reservation: Reservation, now: datetime) -> N
         RentalEvent(
             rental_id=rental.id,
             event_type="reservation_confirmed",
-            from_status=None,
+            from_status=RentalStatus.SCHEDULED if existing is not None else None,
             to_status=RentalStatus.PICKUP_READY,
             source=RentalEventSource.SYSTEM,
             payload_json={

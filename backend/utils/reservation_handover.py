@@ -11,10 +11,10 @@ PAYMENT_AUTHORIZED, и её дожимает ``auto_confirm_paid_reservations``.
 в админке закрывает все незавершённые аренды юнита разом, и следующая
 аренда пропала бы вместе с вернувшейся.
 """
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.models.enums import (
@@ -82,6 +82,10 @@ BOOKABLE_IN_CELL_STATUSES = tuple(
 )
 
 NEXT_BOOKING_NOTICE_EVENT = "next_booking_notice"
+
+# An overdue unit outside the locker has no reliable return date.
+# Leave room for conversion to the local time zone.
+UNKNOWN_RETURN = datetime(9999, 12, 30, tzinfo=timezone.utc)
 
 
 def is_unit_on_hands(unit: InventoryUnit) -> bool:
@@ -198,8 +202,8 @@ async def load_booking_conflicts(
             start = min(start, now)
             if rental.pickup_expires_at is not None:
                 end = max(end, ensure_utc(rental.pickup_expires_at))
-        elif is_unit_on_hands(unit):
-            end = max(end, now)
+        elif is_unit_on_hands(unit) and (end <= now or rental.status != RentalStatus.ACTIVE):
+            end = UNKNOWN_RETURN
         conflicts[unit.id].append((start, end))
     return conflicts
 
@@ -300,6 +304,11 @@ async def release_unit_from_reservation(
     обязана остаться в своём статусе, даже если бронь на неё отменили.
     И только если на вещь больше никто не претендует.
     """
+    await db.execute(
+        update(Rental)
+        .where(Rental.reservation_id == reservation.id, Rental.status == RentalStatus.SCHEDULED)
+        .values(status=RentalStatus.CANCELLED, completed_at=now, cancel_reason="reservation_released")
+    )
     unit = await db.get(InventoryUnit, reservation.inventory_unit_id)
     if unit is None or unit.status != InventoryStatus.RESERVED:
         return
@@ -337,6 +346,26 @@ async def waited_for_unit(
         .limit(1)
     )
     return (await db.scalars(stmt)).first() is not None
+
+
+def prepare_pickup_rental(
+    reservation: Reservation, existing: Rental | None, pin: str, now: datetime,
+    starts_at: datetime, *, waited: bool,
+) -> Rental:
+    rental = existing if existing is not None else Rental(
+        user_id=reservation.user_id, reservation_id=reservation.id,
+        inventory_unit_id=reservation.inventory_unit_id, pickup_locker_id=reservation.locker_id,
+    )
+    rental.status = RentalStatus.PICKUP_READY
+    rental.pickup_pin = pin
+    rental.starts_at = starts_at
+    rental.planned_end_at = calculate_planned_end_at(
+        starts_at, reservation.duration_type, reservation.duration_value
+    )
+    rental.pickup_expires_at = calculate_handover_pickup_expires_at(
+        now, starts_at, waited=waited, booked_at=reservation.created_at
+    )
+    return rental
 
 
 def calculate_handover_pickup_expires_at(
