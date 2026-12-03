@@ -33,6 +33,8 @@ from backend.models.user import User
 from backend.utils.lockers_utils import LOCKER_CELL_STATUSES_BLOCKING_AVAILABILITY
 from backend.utils.products_utils import PLACED_INVENTORY_STATUSES
 from backend.utils.reservation_utils import (
+    DEFAULT_PAYMENT_WINDOW_MINUTES,
+    LOCAL_DAY_TZ,
     calculate_paid_reservation_expires_at,
     calculate_pickup_expires_at,
     calculate_planned_end_at,
@@ -90,6 +92,22 @@ UNKNOWN_RETURN = datetime(9999, 12, 30, tzinfo=timezone.utc)
 
 def is_unit_on_hands(unit: InventoryUnit) -> bool:
     return unit.locker_cell_id is None and unit.status in ON_HANDS_UNIT_STATUSES
+
+
+def latest_booking_pickup(start: datetime, booked_at: datetime, payment_by: datetime | None = None) -> datetime:
+    """Клиент может оплатить в конце окна оплаты и забрать вещь в конце окна выдачи."""
+    if payment_by is None:
+        payment_by = min(start, booked_at) + timedelta(minutes=DEFAULT_PAYMENT_WINDOW_MINUTES)
+    return calculate_handover_pickup_expires_at(
+        max(start, payment_by), start, waited=False, booked_at=booked_at
+    )
+
+
+def booking_occupied_until(
+    start: datetime, booked_at: datetime, duration_type: str, duration_value: int, *,
+    payment_by: datetime | None = None,
+) -> datetime:
+    return calculate_planned_end_at(latest_booking_pickup(start, booked_at, payment_by), duration_type, duration_value)
 
 
 def bookable_unit_locations():
@@ -176,7 +194,10 @@ async def load_booking_conflicts(
             if calculate_paid_reservation_expires_at(reservation) <= now:
                 continue
         start = ensure_utc(reservation.pickup_at or reservation.created_at)
-        end = calculate_planned_end_at(start, reservation.duration_type, reservation.duration_value)
+        end = booking_occupied_until(
+            start, ensure_utc(reservation.created_at), reservation.duration_type, reservation.duration_value,
+            payment_by=ensure_utc(reservation.expires_at) if reservation.status != ReservationStatus.PAYMENT_AUTHORIZED else None,
+        )
         conflicts[reservation.inventory_unit_id].append((start, end))
 
     rentals = await db.scalars(
@@ -195,17 +216,37 @@ async def load_booking_conflicts(
         start = ensure_utc(rental.starts_at or rental.created_at)
         end = ensure_utc(rental.planned_end_at)
         if rental.status == RentalStatus.COMPLETED:
-            if unit.status == InventoryStatus.AVAILABLE:
+            if unit.locker_cell_id is not None and unit.status in HANDOVER_READY_UNIT_STATUSES:
                 continue
             end = ensure_utc(rental.actual_end_at) + timedelta(hours=24)
         elif rental.status in AWAITING_PICKUP_RENTAL_STATUSES:
+            duration = end - start
             start = min(start, now)
-            if rental.pickup_expires_at is not None:
-                end = max(end, ensure_utc(rental.pickup_expires_at))
-        elif is_unit_on_hands(unit) and (end <= now or rental.status != RentalStatus.ACTIVE):
-            end = UNKNOWN_RETURN
+            if rental.pickup_expires_at is not None and ensure_utc(rental.pickup_expires_at) > now:
+                end = max(end, ensure_utc(rental.pickup_expires_at) + max(duration, timedelta()))
+        elif is_unit_on_hands(unit):
+            if end <= now or rental.status != RentalStatus.ACTIVE:
+                end = UNKNOWN_RETURN
+            else:
+                # Новую выдачу в день возврата открывает оператор после проверки.
+                local_end = end.astimezone(LOCAL_DAY_TZ)
+                end = local_end.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
         conflicts[unit.id].append((start, end))
     return conflicts
+
+
+async def find_unit_for_period(
+    db: AsyncSession, units: list[InventoryUnit], *, start: datetime, end: datetime,
+    now: datetime, exclude_reservation_id: UUID | None = None,
+) -> InventoryUnit | None:
+    conflicts = await load_booking_conflicts(
+        db, units, now=now, exclude_reservation_id=exclude_reservation_id
+    )
+    return next((
+        unit for unit in units
+        if all(end <= blocked_from or blocked_until <= start
+               for blocked_from, blocked_until in conflicts[unit.id])
+    ), None)
 
 
 def _queue_key(reservation: Reservation) -> tuple[datetime, datetime, str]:

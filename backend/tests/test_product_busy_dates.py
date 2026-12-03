@@ -229,8 +229,8 @@ class ProductBusyDatesTests(unittest.IsolatedAsyncioTestCase):
 
         async with self.SessionLocal() as db:
             busy = await compute_busy_dates_for_product(db, ids["product_id"])
-        # 2 дня аренды с 10 июля → 10 и 11 июля.
-        self.assertEqual(busy, ["2026-07-10", "2026-07-11"])
+        # Поздний забор 10 июля сдвигает возврат двухсуточной аренды на 12-е.
+        self.assertEqual(busy, ["2026-07-10", "2026-07-11", "2026-07-12"])
 
     async def test_cancelled_reservation_does_not_block(self) -> None:
         ids = await self._seed()
@@ -270,7 +270,7 @@ class ProductBusyDatesTests(unittest.IsolatedAsyncioTestCase):
         async with self.SessionLocal() as db:
             same = await compute_busy_dates_for_product(db, ids["product_id"], locker_id=ids["locker_id"])
             other = await compute_busy_dates_for_product(db, ids["product_id"], locker_id=other_locker)
-        self.assertEqual(same, ["2026-07-10"])
+        self.assertEqual(same, ["2026-07-10", "2026-07-11"])
         self.assertEqual(other, [])
 
     async def test_placed_aggregation_keeps_busy_product_visible(self) -> None:

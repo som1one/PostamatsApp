@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime, time, timezone
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -22,7 +22,7 @@ from backend.utils.products_utils import (
     aggregate_placed_at_locker,
     aggregate_placed_globally,
     aggregate_placed_in_city,
-    compute_busy_dates_for_product,
+    product_calendar_availability,
     load_available_lockers_for_product,
     load_catalog_availability,
     load_media_files_by_ids,
@@ -31,7 +31,8 @@ from backend.utils.products_utils import (
     public_media_url,
     serialize_product_list_item,
 )
-from backend.utils.reservation_handover import load_bookable_units
+from backend.utils.reservation_handover import booking_occupied_until, find_unit_for_period, load_bookable_units
+from backend.utils.reservation_utils import LOCAL_DAY_TZ
 from backend.utils.product_filters import (
     is_product_visible,
     load_product_filter,
@@ -339,10 +340,10 @@ async def get_product_busy_dates(
 
     locker_uuid = _parse_uuid_param(lockerId, "INVALID_LOCKER_ID")
     reservation_uuid = _parse_uuid_param(reservationId, "INVALID_RESERVATION_ID")
-    busy = await compute_busy_dates_for_product(
+    busy, limits = await product_calendar_availability(
         db, product_id, locker_id=locker_uuid, exclude_reservation_id=reservation_uuid
     )
-    return {"data": {"productId": str(product_id), "busyDates": busy}}
+    return {"data": {"productId": str(product_id), "busyDates": busy, "maxRentalDaysByStartDate": limits}}
 
 
 @router.get("/{product_id}/pricing")
@@ -395,15 +396,6 @@ async def get_product_pricing(
     if price is None:
         raise HTTPException(status_code=404, detail="PRICE_PLAN_NOT_FOUND")
 
-    # Тот же набор единиц, из которого потом выбирает создание брони:
-    # и лежащие в ячейках, и выданные из этого постамата на руки.
-    try:
-        units = len(
-            await load_bookable_units(db, locker_id=locker_uuid, product_id=product_id)
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail="PRICING_FAILED") from exc
-
     reschedule_reservation = await _load_reschedule_reservation(
         request,
         db,
@@ -411,9 +403,18 @@ async def get_product_pricing(
         product_id=product_id,
         locker_id=locker_uuid,
     )
-    if units <= 0 and reschedule_reservation is not None:
-        units = 1
-    if units <= 0:
+    units = await load_bookable_units(db, locker_id=locker_uuid, product_id=product_id)
+    if startDate:
+        now = datetime.now(timezone.utc)
+        start = max(now, datetime.combine(start_date, time.min, tzinfo=LOCAL_DAY_TZ))
+        available = await find_unit_for_period(
+            db, units, now=now, start=start,
+            end=booking_occupied_until(start, now, durationType, durationValue),
+            exclude_reservation_id=reschedule_reservation.id if reschedule_reservation else None,
+        )
+        if available is None:
+            raise HTTPException(status_code=409, detail="PRODUCT_NOT_AVAILABLE")
+    elif not units and reschedule_reservation is None:
         raise HTTPException(status_code=409, detail="PRODUCT_NOT_AVAILABLE")
 
     base = price.amount_minor

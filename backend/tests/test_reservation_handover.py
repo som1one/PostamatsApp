@@ -375,7 +375,7 @@ class ReservationHandoverTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(data["handover"]["reason"], "pickup_scheduled")
             confirm_pin.assert_not_awaited()
 
-            for day in (2, 3, 4):
+            for day in (2, 3):
                 catalog_clock.now.return_value = datetime(2026, 12, day, tzinfo=MSK).astimezone(timezone.utc)
                 response = await self.client.get("/products", params={"cityId": str(self.city_id)})
                 self.assertEqual(response.status_code, 200, response.text)
@@ -383,20 +383,28 @@ class ReservationHandoverTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((card["name"], card["availableLockerCount"], card["availableUnitCount"]), ("PS5", 1, 1))
                 self.assertIsNone(card["nextAvailableDate"])
 
-            # Днём 4 декабря полных суток до следующей выдачи уже нет.
+            # Даже аренда на одни сутки с забором 4-го может захватить 5-е.
             catalog_clock.now.return_value = pickup - timedelta(hours=12)
             response = await self.client.get("/products", params={"cityId": str(self.city_id)})
             self.assertEqual(response.status_code, 200, response.text)
             card = response.json()["data"]["products"][0]
             self.assertEqual((card["availableLockerCount"], card["availableUnitCount"]), (0, 0))
-            self.assertEqual(card["nextAvailableDate"], "2026-12-06")
+            self.assertEqual(card["nextAvailableDate"], "2026-12-07")
 
             dates = await self.client.get(f"/products/{self.product_id}/busy-dates", params={"lockerId": str(self.locker_id)})
-            self.assertEqual(dates.json()["data"]["busyDates"], ["2026-12-05"])
+            self.assertEqual(dates.json()["data"]["busyDates"], ["2026-12-05", "2026-12-06"])
+            limits = dates.json()["data"]["maxRentalDaysByStartDate"]
+            for day in ("2026-12-04", "2026-12-05", "2026-12-06"):
+                self.assertEqual(limits[day], 0)
+            self.assertNotIn("2026-12-07", limits)
+            # Вечером 3-го поздняя оплата и получение могут сдвинуть возврат на 5-е.
+            catalog_clock.now.return_value = pickup - timedelta(days=1, hours=4)
+            evening = (await self.client.get(f"/products/{self.product_id}/busy-dates")).json()["data"]
+            self.assertEqual(evening["maxRentalDaysByStartDate"]["2026-12-03"], 0)
             async with SessionLocal() as db:
                 before = await _get_available_inventory_unit(
                     self.locker_id, self.product_id, db,
-                    desired_start=pickup - timedelta(days=1), desired_end=pickup,
+                    desired_start=pickup - timedelta(days=2), desired_end=pickup,
                 )
                 overlapping = await _get_available_inventory_unit(
                     self.locker_id, self.product_id, db,
@@ -428,11 +436,13 @@ class ReservationHandoverTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 200, response.text)
             card = response.json()["data"]["products"][0]
             self.assertEqual((card["availableLockerCount"], card["availableUnitCount"]), (0, 0))
-            self.assertEqual(card["nextAvailableDate"], "2026-12-06")
+            self.assertEqual(card["nextAvailableDate"], "2026-12-07")
 
     async def test_defer_issued_pickup_preserves_paid_order_and_opens_earlier_rental(self):
         pickup = _msk_midnight(2)
-        now = datetime.now(timezone.utc)
+        now = _msk_midnight(0) + timedelta(hours=12)
+        for module in ("backend.routers.reservation", "backend.routers.products", "backend.utils.products_utils"):
+            self.enterContext(patch(f"{module}.datetime", wraps=datetime)).now.return_value = now
         await self._seed_unit_in_cell(InventoryStatus.RESERVED)
         booking_id = await self._seed_paid_reservation(user_id=self.holder_id, pickup_at=pickup)
         rental_id, payment_id, overdue_unit_id = uuid4(), uuid4(), uuid4()
@@ -486,10 +496,22 @@ class ReservationHandoverTests(unittest.IsolatedAsyncioTestCase):
         card = (await self.client.get("/products")).json()["data"]["products"][0]
         self.assertEqual(card["availableUnitCount"], 1)
         busy = (await self.client.get(f"/products/{self.product_id}/busy-dates")).json()["data"]["busyDates"]
-        self.assertEqual(busy, [pickup.astimezone(MSK).date().isoformat()])
+        pickup_day = pickup.astimezone(MSK).date()
+        self.assertEqual(busy, [pickup_day.isoformat(), (pickup_day + timedelta(days=1)).isoformat()])
         payload = {"productId": str(self.product_id), "lockerId": str(self.locker_id), "durationType": "day"}
-        response = await self.client.post("/reservations", headers=auth, json={**payload, "durationValue": 1, "startAt": pickup.isoformat()})
-        self.assertEqual(response.status_code, 409, response.text)
+        for offset in (-1, 0, 1):
+            wanted = {**payload, "durationValue": 1, "startAt": (pickup + timedelta(days=offset)).isoformat()}
+            price = await self.client.get(f"/products/{self.product_id}/pricing", params={
+                "lockerId": str(self.locker_id), "startDate": (pickup_day + timedelta(days=offset)).isoformat(),
+            })
+            self.assertEqual(price.status_code, 409, price.text)
+            for endpoint in ("/reservations/quote", "/reservations"):
+                response = await self.client.post(endpoint, headers=auth, json=wanted)
+                self.assertEqual(response.status_code, 409, response.text)
+                self.assertEqual(response.json()["detail"], "PRODUCT_NOT_AVAILABLE")
+        seventh = {**payload, "durationValue": 1, "startAt": (pickup + timedelta(days=2)).isoformat()}
+        response = await self.client.post("/reservations/quote", headers=auth, json=seventh)
+        self.assertEqual(response.status_code, 200, response.text)
         response = await self.client.post("/reservations", headers=auth, json={**payload, "durationValue": 1})
         self.assertEqual(response.status_code, 200, response.text)
         earlier_id = response.json()["data"]["reservation"]["id"]
@@ -513,6 +535,57 @@ class ReservationHandoverTests(unittest.IsolatedAsyncioTestCase):
         card = response.json()["data"]["products"][0]
         self.assertEqual((card["availableLockerCount"], card["availableUnitCount"]), (0, 0))
         self.assertIsNone(card["nextAvailableDate"])
+
+    async def test_return_day_reopens_after_operator_confirms_the_unit(self):
+        auth = await self._login_customer()
+        rental_id = await self._seed_unit_on_hands(planned_end_in=timedelta(hours=1))
+        today = datetime.now(MSK).date().isoformat()
+        calendar = f"/products/{self.product_id}/busy-dates?lockerId={self.locker_id}"
+        booking = {"productId": str(self.product_id), "lockerId": str(self.locker_id),
+                   "durationType": "day", "durationValue": 1}
+        for before_inspection in (False, True):
+            if before_inspection:
+                await self._return_unit_to_cell(rental_id)
+            data = (await self.client.get(calendar)).json()["data"]
+            self.assertEqual(data["maxRentalDaysByStartDate"][today], 0)
+            response = await self.client.post("/reservations", headers=auth, json=booking)
+            self.assertEqual(response.status_code, 409, response.text)
+        with patch("backend.routers.admin.inventory.get_current_admin", new_callable=AsyncMock) as admin:
+            admin.return_value = (SimpleNamespace(id=uuid4(), role=AdminRole.SUPER_ADMIN), None)
+            response = await self.client.post(
+                "/api/admin/inventory/confirm-ready", json={"inventoryUnitId": str(self.unit_id)}
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+        data = (await self.client.get(calendar)).json()["data"]
+        self.assertNotIn(today, data["busyDates"])
+        self.assertNotIn(today, data["maxRentalDaysByStartDate"])
+        response = await self.client.post("/reservations", headers=auth, json=booking)
+        self.assertEqual(response.status_code, 200, response.text)
+
+    async def test_return_day_can_be_booked_on_a_second_free_unit(self):
+        await self._seed_unit_in_cell(InventoryStatus.RESERVED)
+        pickup = _msk_midnight(2)
+        await self._seed_paid_reservation(user_id=self.holder_id, pickup_at=pickup)
+        second_cell, second_unit = uuid4(), uuid4()
+        async with SessionLocal() as db:
+            db.add_all([
+                LockerCell(id=second_cell, locker_id=self.locker_id, label="A2", external_cell_id="A2",
+                           status=LockerCellStatus.OCCUPIED, supports_return=True),
+                InventoryUnit(id=second_unit, product_id=self.product_id, locker_cell_id=second_cell,
+                              status=InventoryStatus.AVAILABLE),
+            ])
+            await db.commit()
+        calendar = (await self.client.get(f"/products/{self.product_id}/busy-dates",
+                    params={"lockerId": str(self.locker_id)})).json()["data"]
+        self.assertEqual(calendar["busyDates"], [])
+        self.assertEqual(calendar["maxRentalDaysByStartDate"], {})
+        auth = await self._login_customer()
+        response = await self.client.post("/reservations", headers=auth, json={
+            "productId": str(self.product_id), "lockerId": str(self.locker_id),
+            "durationType": "day", "durationValue": 1, "startAt": (pickup + timedelta(days=1)).isoformat(),
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["data"]["reservation"]["inventoryUnitId"], str(second_unit))
 
     async def test_booking_ahead_while_unit_is_on_hands(self):
         """Весь путь: занято → бронь → ожидание → возврат → проверка → PIN."""
@@ -757,8 +830,8 @@ class ReservationHandoverTests(unittest.IsolatedAsyncioTestCase):
                 self.locker_id,
                 self.product_id,
                 db,
-                desired_start=_msk_midnight(6),
-                desired_end=_msk_midnight(7),
+                desired_start=_msk_midnight(7),
+                desired_end=_msk_midnight(8),
             )
             busy = await compute_busy_dates_for_product(
                 db, self.product_id, locker_id=self.locker_id
@@ -770,7 +843,7 @@ class ReservationHandoverTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(before)
         self.assertIsNotNone(after)
         # Календарь обязан говорить то же самое, что и проверка при брони.
-        for days_ahead in range(0, 6):
+        for days_ahead in range(0, 7):
             self.assertIn(
                 _msk_midnight(days_ahead).astimezone(MSK).date().isoformat(), busy
             )

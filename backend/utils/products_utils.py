@@ -468,6 +468,7 @@ async def load_catalog_availability(
         HANDOVER_READY_UNIT_STATUSES,
         UNKNOWN_RETURN,
         bookable_unit_locations,
+        latest_booking_pickup,
         load_booking_conflicts,
     )
 
@@ -546,7 +547,7 @@ async def load_catalog_availability(
         if any(end == UNKNOWN_RETURN for _, end in conflicts[unit.id]):
             continue
         for blocked_from, blocked_until in sorted(conflicts[unit.id]):
-            if start + duration <= blocked_from:
+            if latest_booking_pickup(start, now) + duration <= blocked_from:
                 break
             if blocked_until > start:
                 start = day_at_or_after(blocked_until)
@@ -599,20 +600,21 @@ def serialize_product_list_item(
     }
 
 
-async def compute_busy_dates_for_product(
+async def product_calendar_availability(
     db: AsyncSession,
     product_id: UUID,
     *,
     locker_id: UUID | None = None,
     exclude_reservation_id: UUID | None = None,
-) -> list[str]:
-    """Дни, в которые заняты все экземпляры товара в выбранном постамате."""
-    from backend.utils.reservation_handover import UNKNOWN_RETURN, load_bookable_units, load_booking_conflicts
+) -> tuple[list[str], dict[str, int]]:
+    """Занятые дни и максимальный срок, который помещается на одном экземпляре."""
+    from backend.utils.reservation_handover import (
+        UNKNOWN_RETURN, latest_booking_pickup, load_bookable_units, load_booking_conflicts,
+    )
 
     units = await load_bookable_units(db, locker_id=locker_id, product_id=product_id)
-    if not units:
-        return []
     now = datetime.now(timezone.utc)
+    today = now.astimezone(LOCAL_DAY_TZ).date()
     conflicts = await load_booking_conflicts(
         db,
         units,
@@ -628,7 +630,6 @@ async def compute_busy_dates_for_product(
             start_day = start.astimezone(LOCAL_DAY_TZ).date()
             if end == UNKNOWN_RETURN:
                 # У просроченной вещи нет дня возврата. Закрываем весь горизонт календаря.
-                today = now.astimezone(LOCAL_DAY_TZ).date()
                 days.update(today + timedelta(days=offset) for offset in range(366))
             last_day = (end - timedelta(microseconds=1)).astimezone(LOCAL_DAY_TZ).date()
             # Дата на границе принадлежит следующей аренде, если предыдущая
@@ -636,4 +637,31 @@ async def compute_busy_dates_for_product(
             for offset in range(min((last_day - start_day).days + 1, 366)):
                 days.add(start_day + timedelta(days=offset))
         busy_by_unit.append(days)
-    return sorted(day.isoformat() for day in set.intersection(*busy_by_unit))
+    busy = set.intersection(*busy_by_unit) if busy_by_unit else set()
+    limits: dict[str, int] = {}
+    # Для каждой даты выбираем экземпляр, на котором целиком помещается самый
+    # длинный срок. Дату с пределом 0 иногда можно выбрать как день возврата.
+    for offset in range(61):
+        day = today + timedelta(days=offset)
+        start = max(now, datetime.combine(day, time.min, tzinfo=LOCAL_DAY_TZ))
+        latest = latest_booking_pickup(start, now)
+        max_days = 0
+        for ranges in conflicts.values():
+            next_conflict = min((a for a, b in ranges if b > start), default=None)
+            if next_conflict is None:
+                # У этого экземпляра нет следующей брони: длительность не ограничена.
+                break
+            max_days = max(max_days, (next_conflict - latest).days)
+        else:
+            limits[day.isoformat()] = max_days
+    return sorted(day.isoformat() for day in busy), limits
+
+
+async def compute_busy_dates_for_product(
+    db: AsyncSession, product_id: UUID, *, locker_id: UUID | None = None,
+    exclude_reservation_id: UUID | None = None,
+) -> list[str]:
+    busy, _ = await product_calendar_availability(
+        db, product_id, locker_id=locker_id, exclude_reservation_id=exclude_reservation_id
+    )
+    return busy

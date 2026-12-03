@@ -114,7 +114,7 @@ function CheckoutContent() {
         lockerId,
         durationType,
         durationValue,
-        undefined,
+        sourceReservationId || undefined,
         startAt || undefined,
       ),
       // Бонусы не должны блокировать оформление: если счёт не загрузился,
@@ -144,7 +144,7 @@ function CheckoutContent() {
     return () => {
       active = false;
     };
-  }, [durationType, durationValue, lockerId, productId, startAt]);
+  }, [durationType, durationValue, lockerId, productId, sourceReservationId, startAt]);
 
   async function handleCheckout() {
     if (!pricing) {

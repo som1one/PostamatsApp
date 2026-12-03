@@ -119,6 +119,9 @@ export function RentalDateRangePicker({
   maxDays = 30,
   mode = "range",
   disabledDates,
+  disabled = false,
+  maxRentalDaysByStartDate,
+  minimumDays = 1,
 }: {
   value: DateRangeValue;
   onChange: (next: DateRangeValue) => void;
@@ -134,6 +137,9 @@ export function RentalDateRangePicker({
   // Список дат (YYYY-MM-DD), занятых бронью/арендой. Эти дни нельзя
   // выбрать; внутри диапазона они тоже блокируют выбор «через занятое».
   disabledDates?: readonly string[];
+  disabled?: boolean;
+  maxRentalDaysByStartDate?: Readonly<Record<string, number>>;
+  minimumDays?: number;
 }) {
   const today = useMemo(() => {
     const now = new Date();
@@ -210,15 +216,23 @@ export function RentalDateRangePicker({
     [disabledSet],
   );
 
+  function canSelectEnd(iso: string): boolean {
+    if (mode === "single" || pendingEdge !== "end" || iso <= value.startDate) return false;
+    const days = daysBetweenInclusive(value.startDate, iso);
+    return days >= minimumDays && days <= (maxRentalDaysByStartDate?.[value.startDate] ?? Infinity) &&
+      !hasBusyBetween(value.startDate, iso);
+  }
+
   function isCellDisabled(iso: string): boolean {
-    return iso < minSelectableISO || iso > maxSelectableISO || disabledSet.has(iso);
+    return disabled || iso < minSelectableISO || iso > maxSelectableISO || disabledSet.has(iso) ||
+      (!canSelectEnd(iso) && (maxRentalDaysByStartDate?.[iso] ?? Infinity) < minimumDays);
   }
 
   function getNextAvailable(startISO: string): string | null {
     const start = parseInputDate(startISO);
     if (!start) return null;
     const cursor = new Date(start);
-    cursor.setDate(cursor.getDate() + 1);
+    cursor.setDate(cursor.getDate() + minimumDays);
     while (toInputDate(cursor) <= maxSelectableISO) {
       if (!disabledSet.has(toInputDate(cursor))) {
         return toInputDate(cursor);
@@ -251,7 +265,7 @@ export function RentalDateRangePicker({
         return;
       }
       // Нельзя замкнуть диапазон поверх занятых дней.
-      if (hasBusyBetween(value.startDate, cell.iso)) {
+      if (!canSelectEnd(cell.iso)) {
         const nextAvail = getNextAvailable(cell.iso);
         onChange({ startDate: cell.iso, endDate: nextAvail || cell.iso });
         setPendingEdge("end");
@@ -373,7 +387,7 @@ export function RentalDateRangePicker({
             const outOfWindow =
               cell.iso < minSelectableISO || cell.iso > maxSelectableISO;
             const isBusy = disabledSet.has(cell.iso);
-            const disabled = outOfWindow || isBusy;
+            const disabled = isCellDisabled(cell.iso);
             const isStart = startDateObj
               ? isSameDay(cell.date, startDateObj)
               : false;
@@ -405,7 +419,7 @@ export function RentalDateRangePicker({
                 role="gridcell"
                 disabled={disabled}
                 aria-current={isStart || isEnd ? "date" : undefined}
-                aria-label={`${cell.date.getDate()} ${MONTHS_GENITIVE[cell.date.getMonth()]} ${cell.date.getFullYear()}${isBusy ? ", занято" : ""}`}
+                aria-label={`${cell.date.getDate()} ${MONTHS_GENITIVE[cell.date.getMonth()]} ${cell.date.getFullYear()}${disabled && !outOfWindow ? ", занято" : ""}`}
                 onClick={() => handleCellClick(cell)}
               >
                 {cell.date.getDate()}
