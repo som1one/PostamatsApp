@@ -32,6 +32,7 @@ from backend.core.database import Base, SessionLocal, engine  # noqa: E402
 from backend.models.admin_account import AdminAccount  # noqa: E402
 from backend.models.city import City  # noqa: E402
 from backend.models.enums import AdminRole  # noqa: E402
+from backend.models.price_plan import PricePlan  # noqa: E402
 from backend.models.product import Product  # noqa: E402
 from backend.models.product_filter import ProductFilter  # noqa: E402
 from backend.routers.admin import cities as admin_cities  # noqa: E402
@@ -43,6 +44,8 @@ from backend.schemas.admin_panel_schemas import (  # noqa: E402
 )
 from backend.schemas.product_filter_schemas import AdminCreateProductFilterPayload  # noqa: E402
 from backend.utils.admin_auth_utils import hash_password  # noqa: E402
+from backend.utils.product_filters import load_product_filter  # noqa: E402
+from backend.utils.rental_pricing import resolve_rental_price  # noqa: E402
 from scripts import apply_catalog_bundle  # noqa: E402
 
 SYNC_DB_URL = "sqlite:///" + (TEST_ROOT / "db.sqlite3").resolve().as_posix()
@@ -208,6 +211,45 @@ class AdminEditsSurviveDeployTests(unittest.IsolatedAsyncioTestCase):
                 await self._edit_product_like_the_admin_form(slug="vacuum-new")
         self.assertEqual(ctx.exception.status_code, 409)
         self.assertIsNotNone(_read(Product, slug="vacuum"))
+
+    async def test_daily_price_recalculates_rental_prices_and_survives_deploy(self):
+        bundle = copy.deepcopy(BUNDLE)
+        payload = bundle["products"][0]
+        first_plan = payload["pricePlans"][0]
+        payload["pricePlans"].extend(
+            {**first_plan, "name": f"{days} days", "durationValue": days, "baseAmount": "1000.00"}
+            for days in (2, 3, 7)
+        )
+        payload["pricePlans"].append({
+            **first_plan, "name": "6 hours", "durationType": "hour", "durationValue": 6,
+            "baseAmount": "450.00",
+        })
+        payload["filter"] = {
+            **dict.fromkeys(("name", "shortDescription", "fullDescription", "rulesText",
+                             "kitDescription", "coverFileKey")),
+            "pricePlans": [{**first_plan, "baseAmount": 99000}],
+            "isActive": True,
+        }
+        _deploy(bundle)
+        product = _read(Product, slug="vacuum")
+        original_plan = _read(PricePlan, product_id=product.id, duration_type="day", duration_value=1)
+
+        await self._edit_product_like_the_admin_form(dailyPriceMinor=149000)
+        _deploy(bundle)
+
+        async with SessionLocal() as db:
+            detail = await admin_products.get_admin_product(_request(), product.id, db)
+            self.assertEqual(detail["data"]["product"]["dailyPriceMinor"], 149000)
+            product_filter = await load_product_filter(db, product.id)
+            self.assertEqual(product_filter.price_plans_json[0]["baseAmount"], 149000)
+            for days, amount in {1: 149000, 2: 283000, 3: 402000, 7: 897000, 9: 1126000}.items():
+                with self.subTest(days=days):
+                    price = await resolve_rental_price(db, product.id, product_filter, "day", days)
+                    self.assertEqual(price.amount_minor, amount)
+                    if days in (1, 9):
+                        self.assertEqual(price.plan.id, original_plan.id)
+            hourly_price = await resolve_rental_price(db, product.id, product_filter, "hour", 6)
+            self.assertEqual(hourly_price.amount_minor, 45000)
 
     async def test_city_settings_edited_in_admin_survive_the_next_deploy(self):
         city = _read(City, slug="vn")

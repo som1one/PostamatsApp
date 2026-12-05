@@ -24,7 +24,18 @@ from backend.routers.admin.auth import get_current_admin
 from backend.schemas.admin_panel_schemas import AdminCreateProductPayload, AdminUpdateProductPayload
 from backend.utils.admin_audit import record_admin_audit
 from backend.utils.admin_edits import changed_fields, is_catalog_product, mark_admin_edited
+from backend.utils.lockers_utils import price_plan_to_minor_units
+from backend.utils.product_filters import (
+    find_effective_filter_price_plan,
+    load_product_filter,
+    minor_to_major_decimal,
+)
 from backend.utils.products_utils import load_media_files_by_ids, load_product_images_with_urls, public_media_url
+from backend.utils.rental_pricing import (
+    MAX_PROGRESSIVE_DAYS,
+    daily_tariff_amount_minor,
+    is_rub_daily_tariff,
+)
 
 router = APIRouter(
     prefix="/api/admin/products",
@@ -34,6 +45,7 @@ router = APIRouter(
 )
 
 SLUG_PATTERN = re.compile(r"[^a-z0-9-]+")
+MAX_PLAN_AMOUNT_MINOR = 9_999_999_999  # Numeric(10, 2)
 
 
 def normalize_product_slug(raw_slug: str) -> str:
@@ -132,6 +144,70 @@ def _serialize_plan(p: PricePlan) -> dict:
         "isActive": p.is_active,
         "sortOrder": p.sort_order,
     }
+
+
+async def _update_daily_price(db: AsyncSession, product_id: UUID, amount_minor: int) -> None:
+    def amount_for_days(days: int) -> int:
+        value = daily_tariff_amount_minor(amount_minor, days)
+        if value > MAX_PLAN_AMOUNT_MINOR:
+            raise HTTPException(status_code=422, detail="Слишком высокая цена за сутки")
+        return value
+
+    amount_for_days(MAX_PROGRESSIVE_DAYS)
+    plans = (
+        await db.scalars(
+            select(PricePlan)
+            .where(PricePlan.product_id == product_id, PricePlan.duration_type == "day")
+            .order_by(PricePlan.sort_order, PricePlan.id)
+        )
+    ).all()
+    if any(plan.is_active and not is_rub_daily_tariff(plan.duration_type, plan.currency) for plan in plans):
+        raise HTTPException(status_code=422, detail="Суточные тарифы товара должны быть в рублях")
+
+    base_plans = [
+        plan for plan in plans
+        if plan.duration_value == 1 and is_rub_daily_tariff(plan.duration_type, plan.currency)
+    ]
+    if not base_plans:
+        db.add(PricePlan(
+            product_id=product_id,
+            name="1 день",
+            duration_type="day",
+            duration_value=1,
+            base_amount=minor_to_major_decimal(amount_minor),
+            currency="RUB",
+        ))
+    elif not any(plan.is_active for plan in base_plans):
+        base_plans[0].is_active = True
+
+    for plan in plans:
+        if plan.duration_value > 0 and is_rub_daily_tariff(plan.duration_type, plan.currency):
+            plan.base_amount = minor_to_major_decimal(amount_for_days(plan.duration_value))
+
+    product_filter = await db.scalar(
+        select(ProductFilter).where(ProductFilter.product_id == product_id).with_for_update()
+    )
+    if product_filter is None or not product_filter.price_plans_json:
+        return
+
+    # Цены фильтра имеют приоритет на витрине и при бронировании.
+    tariffs = []
+    repriced = False
+    for tariff in product_filter.price_plans_json:
+        if isinstance(tariff, dict) and is_rub_daily_tariff(
+            str(tariff.get("durationType") or ""), str(tariff.get("currency") or "RUB")
+        ):
+            try:
+                days = int(tariff.get("durationValue"))
+            except (TypeError, ValueError):
+                days = 0
+            if days > 0:
+                tariff = {**tariff, "baseAmount": amount_for_days(days)}
+                repriced = True
+        tariffs.append(tariff)
+    if repriced:
+        product_filter.price_plans_json = tariffs
+        mark_admin_edited(product_filter, {"tariffs"})
 
 
 def _editable_product_fields(product: Product) -> dict:
@@ -275,6 +351,19 @@ async def get_admin_product(
             .order_by(PricePlan.sort_order.asc(), PricePlan.name.asc())
         )
     ).all()
+    product_filter = await load_product_filter(db, product.id)
+    filter_daily_plan = find_effective_filter_price_plan(product_filter, "day", 1)
+    daily_price_minor = None
+    if filter_daily_plan and filter_daily_plan["currency"].upper() == "RUB":
+        daily_price_minor = filter_daily_plan["baseAmount"]
+    else:
+        daily_plan = next(
+            (plan for plan in plans if plan.is_active and plan.duration_value == 1
+             and is_rub_daily_tariff(plan.duration_type, plan.currency)),
+            None,
+        )
+        if daily_plan is not None:
+            daily_price_minor = price_plan_to_minor_units(daily_plan.base_amount, daily_plan.currency)
     images = await load_product_images_with_urls(db, product.id)
 
     cover_url = None
@@ -300,6 +389,7 @@ async def get_admin_product(
                 "specsJson": product.specs_json,
                 "isActive": product.is_active,
                 "weekdayPricingEnabled": product.weekday_pricing_enabled,
+                "dailyPriceMinor": daily_price_minor,
                 "coverFileId": str(product.cover_file_id) if product.cover_file_id else None,
                 "coverUrl": cover_url,
                 "images": images,
@@ -397,7 +487,7 @@ async def update_admin_product(
 ):
     admin, _ = await get_current_admin(request, db)
 
-    product = await db.get(Product, product_id)
+    product = await db.get(Product, product_id, with_for_update=True)
     if product is None:
         raise HTTPException(status_code=404, detail="Товар не найден")
 
@@ -473,6 +563,9 @@ async def update_admin_product(
     edited = changed_fields(fields_before, _editable_product_fields(product))
     if gallery_before is not None and gallery_before != gallery_file_ids:
         edited.add("galleryFileIds")
+    if payload.dailyPriceMinor is not None:
+        await _update_daily_price(db, product.id, payload.dailyPriceMinor)
+        edited.add("dailyPriceMinor")
     mark_admin_edited(product, edited)
 
     try:
@@ -486,6 +579,7 @@ async def update_admin_product(
             payload={
                 "fields": list(data.keys()),
                 "changed": sorted(edited),
+                **({"dailyPriceMinor": payload.dailyPriceMinor} if payload.dailyPriceMinor is not None else {}),
                 "coverFileId": str(product.cover_file_id) if product.cover_file_id else None,
                 "galleryCount": len(gallery_file_ids) if gallery_file_ids is not None else None,
             },

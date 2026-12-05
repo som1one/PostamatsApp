@@ -166,6 +166,9 @@ class AdminUpdateProductPayload(BaseModel):
     brand: str | None = Field(default=None, max_length=200)
     isActive: bool | None = None
     weekdayPricingEnabled: bool | None = None
+    dailyPriceMinor: int | None = Field(
+        default=None, strict=True, ge=1, description="Базовая цена за сутки в копейках"
+    )
     specsJson: dict[str, Any] | None = None
     coverFileId: UUID | None = Field(default=None, description="ID media-файла обложки")
     galleryFileIds: list[UUID] | None = Field(

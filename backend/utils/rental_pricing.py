@@ -9,8 +9,8 @@
 показывает под календарём: 2 суток — −5%, 3 — −10%, далее −1% за каждые
 следующие сутки, но не больше 25% за весь срок. Готовый тариф на тот же
 срок всегда главнее шкалы — тарифы на 2/3/7 дней в
-``deploy/catalog-sync.bundle.json`` посчитаны этой же шкалой, при смене
-шкалы или суточной цены их надо пересчитать.
+``deploy/catalog-sync.bundle.json`` посчитаны этой же шкалой. При смене
+суточной цены админка пересчитывает готовые суточные тарифы по ней же.
 
 Поверх цены за срок может действовать наценка по дням недели (владелец
 поднимает цену на выходные): у товара с галочкой
@@ -70,6 +70,17 @@ def progressive_total_minor(base_per_day_minor: int, days: int) -> int:
     scaled = base_per_day_minor * days * (100 - progressive_discount_percent(days))
     step = _ROUND_TO_MINOR * 100
     return (scaled + step // 2) // step * _ROUND_TO_MINOR
+
+
+def daily_tariff_amount_minor(base_per_day_minor: int, days: int) -> int:
+    """Тариф на одни сутки хранится без округления до 10 ₽."""
+    if days == 1:
+        return base_per_day_minor
+    return progressive_total_minor(base_per_day_minor, days)
+
+
+def is_rub_daily_tariff(duration_type: str, currency: str) -> bool:
+    return duration_type.strip().lower() == "day" and currency.strip().upper() == "RUB"
 
 
 def weekday_markup_total_minor(

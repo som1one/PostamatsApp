@@ -3935,6 +3935,14 @@ function renderProductDetailModal() {
           <label class="checkbox-field"><input id="product-edit-weekday-pricing" type="checkbox" ${
             !isNew && P?.weekdayPricingEnabled ? " checked" : ""
           } /><span>Цена зависит от дня недели (наценки — над таблицей товаров)</span></label>
+          ${!isNew ? `
+          <label class="field"><span>Базовая цена за сутки, ₽</span>
+            <input id="product-edit-daily-price" type="number" min="0.01" step="0.01"
+              value="${P?.dailyPriceMinor == null ? "" : P.dailyPriceMinor / 100}"
+              aria-describedby="product-daily-price-hint" ${P?.dailyPriceMinor == null ? "" : "required"} />
+          </label>
+          <p id="product-daily-price-hint" class="muted-inline">Тарифы на несколько суток пересчитаются при сохранении карточки.</p>
+          ` : ""}
           <div class="user-detail-action-row">
             <button type="button" class="primary-button" data-product-action="save">${isNew ? "Создать" : "Сохранить"}</button>
           </div>
@@ -3943,7 +3951,7 @@ function renderProductDetailModal() {
       ${
         !isNew && plansRows
           ? `<div class="detail-block">
-        <h4 class="detail-block-title">Тарифы (только просмотр)</h4>
+        <h4 class="detail-block-title">Тарифы</h4>
         <div class="table-scroll">
           <table class="data-table data-table-compact">
             <thead><tr><th>Название</th><th>Период</th><th>Цена</th><th>Активен</th></tr></thead>
@@ -4153,12 +4161,31 @@ async function handleProductDetailClick(event) {
       if (slugRaw) {
         patchBody.slug = slugRaw;
       }
+      const dailyPrice = document.getElementById("product-edit-daily-price");
+      if (dailyPrice) {
+        const priceMinor = dailyPrice.value === "" ? null : Math.round(dailyPrice.valueAsNumber * 100);
+        if (priceMinor !== state.productDetail.dailyPriceMinor || dailyPrice.validity.badInput) {
+          if (!dailyPrice.reportValidity()) {
+            return;
+          }
+          if (priceMinor !== null) {
+            patchBody.dailyPriceMinor = priceMinor;
+          }
+        }
+      }
       await authorizedRequest(`/api/admin/products/${encodeURIComponent(id)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(patchBody),
       });
       showToast("success", "Сохранено.");
+      if (patchBody.dailyPriceMinor !== undefined) {
+        if (state.productDetail?.id === id) {
+          await openProductDetail(id);
+        }
+        await loadProducts();
+        return;
+      }
     }
     closeModal();
     await loadProducts();

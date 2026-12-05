@@ -146,7 +146,7 @@ async def create_product_filter(
 ):
     admin, _ = await _require_admin_or_403(request, db)
 
-    product = await db.get(Product, payload.productId)
+    product = await db.get(Product, payload.productId, with_for_update=True)
     if product is None:
         raise HTTPException(status_code=404, detail="PRODUCT_NOT_FOUND")
 
@@ -203,7 +203,7 @@ async def update_product_filter(
 ):
     admin, _ = await _require_admin_or_403(request, db)
 
-    product = await db.get(Product, product_id)
+    product = await db.get(Product, product_id, with_for_update=True)
     if product is None:
         raise HTTPException(status_code=404, detail="PRODUCT_NOT_FOUND")
 

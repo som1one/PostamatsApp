@@ -32,6 +32,7 @@ from backend.models.product_image import ProductImage
 from backend.utils.admin_edits import admin_edited
 from backend.utils.local_storage import store_local_upload
 from backend.utils.products_utils import public_media_url
+from backend.utils.rental_pricing import is_rub_daily_tariff
 from backend.utils.uploads_utils import bucket_for_media_kind
 
 
@@ -437,7 +438,7 @@ def _upsert_product(
     cover_media: MediaFile | None,
     stats: SyncStats,
 ) -> Product:
-    product = session.scalar(select(Product).where(Product.slug == payload["slug"]))
+    product = session.scalar(select(Product).where(Product.slug == payload["slug"]).with_for_update())
     if product is None:
         product = Product(
             category_id=category.id,
@@ -479,6 +480,7 @@ def _sync_price_plans(
     plans: list[dict[str, Any]],
     stats: SyncStats,
 ) -> None:
+    keep_daily_prices = _keep_admin_edits(stats, "product", product.slug, product, {"dailyPriceMinor"})
     existing = {
         (item.duration_type, int(item.duration_value)): item
         for item in session.scalars(select(PricePlan).where(PricePlan.product_id == product.id)).all()
@@ -488,6 +490,9 @@ def _sync_price_plans(
         key = (payload["durationType"], int(payload["durationValue"]))
         seen_keys.add(key)
         plan = existing.get(key)
+        currency = plan.currency if plan is not None else payload["currency"]
+        if keep_daily_prices and is_rub_daily_tariff(key[0], currency):
+            continue
         if plan is None:
             plan = PricePlan(
                 product_id=product.id,
@@ -511,6 +516,8 @@ def _sync_price_plans(
         stats.plans_updated += 1
 
     for key, plan in existing.items():
+        if keep_daily_prices and is_rub_daily_tariff(plan.duration_type, plan.currency):
+            continue
         if key not in seen_keys and plan.is_active:
             plan.is_active = False
             stats.plans_deactivated += 1
