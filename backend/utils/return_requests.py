@@ -207,7 +207,6 @@ async def complete_return_request(
         return None, None
     unit = await db.get(InventoryUnit, rental.inventory_unit_id)
     cell = await db.get(LockerCell, request.cell_id)
-    locker = await db.get(LockerLocation, request.locker_id)
 
     if request.status == ReturnRequestStatus.COMPLETED:
         return rental, unit
@@ -217,6 +216,39 @@ async def complete_return_request(
     ):
         return None, None
 
+    request.status = ReturnRequestStatus.COMPLETED
+    request.provider_event_id = provider_event_id
+    request.closed_at = now if ready_by_admin_id is not None else request.closed_at or now
+    request.completed_at = now
+
+    await complete_return_at_cell(
+        db,
+        rental=rental,
+        unit=unit,
+        cell=cell,
+        locker_id=request.locker_id,
+        cell_id=request.cell_id,
+        now=now,
+        source=source,
+        event_payload={"returnRequestId": str(request.id), "providerEventId": provider_event_id},
+        ready_by_admin_id=ready_by_admin_id,
+    )
+    return rental, unit
+
+
+async def complete_return_at_cell(
+    db: AsyncSession,
+    *,
+    rental: Rental,
+    unit: InventoryUnit | None,
+    cell: LockerCell | None,
+    locker_id: UUID,
+    cell_id: UUID,
+    now: datetime,
+    source: RentalEventSource,
+    event_payload: dict,
+    ready_by_admin_id: UUID | None = None,
+) -> None:
     prev_rental_status = rental.status
     prev_unit_status = unit.status if unit is not None else None
     prev_cell_id = unit.locker_cell_id if unit is not None else None
@@ -225,13 +257,8 @@ async def complete_return_request(
         prev_cell = await db.get(LockerCell, prev_cell_id)
         prev_locker_id = prev_cell.locker_id if prev_cell is not None else None
 
-    request.status = ReturnRequestStatus.COMPLETED
-    request.provider_event_id = provider_event_id
-    request.closed_at = now if ready_by_admin_id is not None else request.closed_at or now
-    request.completed_at = now
-
     rental.status = RentalStatus.COMPLETED
-    rental.return_locker_id = request.locker_id
+    rental.return_locker_id = locker_id
     rental.actual_end_at = now
     rental.completed_at = now
     rental.cancel_reason = None
@@ -241,7 +268,7 @@ async def complete_return_request(
             InventoryStatus.AVAILABLE if ready_by_admin_id is not None
             else InventoryStatus.AWAITING_CONFIRMATION
         )
-        unit.locker_cell_id = request.cell_id
+        unit.locker_cell_id = cell_id
         if ready_by_admin_id is not None:
             unit.last_check_at = now
 
@@ -255,9 +282,9 @@ async def complete_return_request(
             db,
             unit=unit,
             from_locker_id=prev_locker_id,
-            to_locker_id=locker.id if locker is not None else request.locker_id,
+            to_locker_id=locker_id,
             from_cell_id=prev_cell_id,
-            to_cell_id=request.cell_id,
+            to_cell_id=cell_id,
             from_status=prev_unit_status,
             to_status=unit.status,
             reason="admin_confirm_return" if ready_by_admin_id is not None else "return_awaiting_confirmation",
@@ -271,15 +298,10 @@ async def complete_return_request(
             from_status=prev_rental_status,
             to_status=RentalStatus.COMPLETED,
             source=source,
-            payload_json={
-                "returnRequestId": str(request.id),
-                "providerEventId": provider_event_id,
-            },
+            payload_json=event_payload,
         )
     )
 
     # Бонусы за заказ начисляем именно здесь — аренда закрылась, товар у нас,
     # отзывать начисление уже не придётся.
     await accrue_rental_bonus(db, rental=rental)
-
-    return rental, unit

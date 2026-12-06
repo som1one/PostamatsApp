@@ -3254,7 +3254,14 @@ function renderRentalDetailModal() {
   const canTakeBack = rentalCanBeTakenBack(r.status);
   const canDeferPickup = canTakeBack && d.reservation && Date.parse(r.startsAt) > Date.now() + 3600000;
   const canDeleteRecord = rentalIsDeletable(r.status);
-  const manualReturn = d.manualReturn;
+  const manualReturn = d.manualReturn || d.manualReturnPlacement;
+  const returnCells = d.manualReturn
+    ? [{ id: d.manualReturn.cellId, label: d.manualReturn.cellLabel }]
+    : d.manualReturnPlacement?.cells || [];
+  const returnCellOptions = returnCells.map((cell) => {
+    const label = [cell.label, cell.size, cell.occupied ? "занята" : null].filter(Boolean).join(" · ");
+    return `<option value="${escapeHtml(cell.id)}">${escapeHtml(label)}</option>`;
+  }).join("");
 
   const eventsRows = (r.events || [])
     .map(
@@ -3277,20 +3284,33 @@ function renderRentalDetailModal() {
       <p class="muted-inline">${
         canTakeBack
           ? "Снять — отменить аренду, которую ещё не забрали: клиенту вернутся деньги, PIN ячейки сменится. "
-          : "Снять нельзя: ячейку уже открывали или вещь у клиента. "
-      }${manualReturn
-        ? `Подтвердите возврат, когда проверите товар и закроете ячейку ${escapeHtml(manualReturn.cellLabel)} в постамате «${escapeHtml(manualReturn.lockerName)}».`
-        : "Принудительно завершить — закрыть как успешный возврат (без вебхука)."
+          : manualReturn
+            ? "Примите возврат, когда проверите товар и положите его в ячейку."
+            : "Принудительно завершить — закрыть как успешный возврат."
       }</p>
       <div class="user-detail-action-row">
         ${canDeferPickup ? `<button type="button" class="ghost-button" data-rental-detail-defer>Отложить выдачу до начала брони</button>` : ""}
         ${canTakeBack ? `<button type="button" class="ghost-button" data-rental-detail-cancel>Снять аренду</button>` : ""}
         ${r.status === "incident" ? `<button type="button" class="ghost-button" data-rental-detail-restore>Товар у клиента</button>` : ""}
-        ${manualReturn
-          ? `<button type="button" class="ghost-button" data-rental-detail-confirm-returned>Товар возвращён</button>`
-          : `<button type="button" class="table-danger-button" data-rental-detail-force-complete>Форс-мажор: завершить</button>`
-        }
+        ${manualReturn ? "" : `<button type="button" class="table-danger-button" data-rental-detail-force-complete>Форс-мажор: завершить</button>`}
       </div>
+      ${manualReturn ? `
+        <details class="rental-manual-return">
+          <summary class="ghost-button">Принять ручной возврат</summary>
+          <p>Постамат «${escapeHtml(manualReturn.lockerName)}»</p>
+          ${returnCells.length ? `
+            <label class="field">
+              <span id="rental-detail-return-cell-label">Ячейка</span>
+              <select data-rental-detail-return-cell aria-labelledby="rental-detail-return-cell-label" required>
+                ${d.manualReturn ? "" : '<option value="">Выберите ячейку</option>'}
+                ${returnCellOptions}
+              </select>
+            </label>
+            <p class="muted-inline">Перед подтверждением убедитесь, что товар исправен и лежит в закрытой ячейке.</p>
+            <button type="button" class="primary-button" data-rental-detail-confirm-returned>Подтвердить возврат</button>
+          ` : '<p class="muted-inline">В постамате нет ячеек для ручного возврата.</p>'}
+        </details>
+      ` : ""}
     </div>
   `;
 
@@ -3631,18 +3651,28 @@ async function handleRentalDetailClick(event) {
       showToast("success", "Аренда восстановлена.");
       await reloadRentalsContext();
     } else if (btn.hasAttribute("data-rental-detail-confirm-returned")) {
-      const attempt = state.rentalDetail?.manualReturn;
-      if (!attempt?.requestId || !window.confirm(
-        `Товар исправен и лежит в закрытой ячейке ${attempt.cellLabel} постамата «${attempt.lockerName}»? Аренда завершится, и товар снова будет доступен для бронирования.`,
-      )) {
+      const cellSelect = btn.closest(".rental-manual-return")?.querySelector("[data-rental-detail-return-cell]");
+      if (!cellSelect?.reportValidity()) {
         return;
       }
-      await authorizedRequest(
-        `/api/admin/rentals/${safeId}/confirm-returned/${encodeURIComponent(attempt.requestId)}`,
-        { method: "POST" },
-      );
+      const attempt = state.rentalDetail?.manualReturn;
+      if (attempt?.requestId) {
+        await authorizedRequest(
+          `/api/admin/rentals/${safeId}/confirm-returned/${encodeURIComponent(attempt.requestId)}`,
+          { method: "POST" },
+        );
+      } else {
+        await authorizedRequest(`/api/admin/rentals/${safeId}/manual-return`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cellId: cellSelect.value }),
+        });
+      }
       showToast("success", "Возврат подтверждён, товар снова доступен для аренды.");
       await reloadRentalsContext();
+      if (state.inventory.selectedLockerId) {
+        await loadInventoryCells();
+      }
     } else if (btn.hasAttribute("data-rental-detail-force-complete")) {
       if (
         !window.confirm(

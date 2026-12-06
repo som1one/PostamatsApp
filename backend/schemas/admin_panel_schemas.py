@@ -103,6 +103,10 @@ class AdminPlaceProductInCellPayload(BaseModel):
     openCell: bool = Field(default=True, description="Отправить ESI команду открытия ячейки")
 
 
+class AdminManualRentalReturnPayload(BaseModel):
+    cellId: UUID
+
+
 class AdminTakeForServicePayload(BaseModel):
     reason: str | None = Field(
         default=None, max_length=500, description="Причина изъятия на обслуживание"

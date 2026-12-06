@@ -427,6 +427,19 @@
   margin-bottom: 10px;
 }
 
+.rental-manual-return {
+  max-width: 420px;
+}
+
+.rental-manual-return summary {
+  width: fit-content;
+  cursor: pointer;
+}
+
+.rental-manual-return p {
+  margin: 10px 0;
+}
+
 .detail-block {
   padding: 14px 16px;
   border: 1px solid var(--line);

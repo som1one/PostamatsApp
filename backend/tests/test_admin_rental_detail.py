@@ -423,6 +423,11 @@ class AdminRentalDetailTests(unittest.IsolatedAsyncioTestCase):
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             url = f"/api/admin/rentals/{self.rental_id}/confirm-returned"
+            manual = await client.post(
+                f"/api/admin/rentals/{self.rental_id}/manual-return",
+                json={"cellId": str(self.cell_id)},
+            )
+            self.assertEqual(manual.status_code, 409, manual.text)
             stale = await client.post(f"{url}/{uuid4()}")
             self.assertEqual(stale.status_code, 409, stale.text)
             with patch.object(settings, "ESI_DEV_STUB", False), patch(
@@ -459,6 +464,76 @@ class AdminRentalDetailTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(unit.locker_cell_id, cell.id)
             self.assertEqual(cell.status, LockerCellStatus.OCCUPIED)
             self.assertEqual(movement.performed_by_admin_id, self.admin_id)
+
+    async def test_manual_return_without_request_uses_the_same_unit(self):
+        chosen_cell_id = uuid4()
+        async with SessionLocal() as db:
+            unit = await db.get(InventoryUnit, self.unit_id)
+            unit.locker_cell_id = None
+            db.add(LockerCell(
+                id=chosen_cell_id,
+                locker_id=self.locker_id,
+                label="B14",
+                external_cell_id="B14",
+                status=LockerCellStatus.VACANT,
+            ))
+            await db.commit()
+        detail = await self._detail()
+        self.assertIsNone(detail["manualReturn"])
+        self.assertEqual(detail["manualReturnPlacement"]["lockerName"], "ПВЗ Московский")
+        self.assertEqual(
+            detail["manualReturnPlacement"]["cells"],
+            [
+                {"id": str(self.cell_id), "label": "A12", "size": None, "occupied": True},
+                {"id": str(chosen_cell_id), "label": "B14", "size": None, "occupied": False},
+            ],
+        )
+
+        payload = {"cellId": str(chosen_cell_id)}
+        url = f"/api/admin/rentals/{self.rental_id}/manual-return"
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            async with SessionLocal() as db:
+                # После загрузки карточки ячейку мог занять другой оператор.
+                cell = await db.get(LockerCell, chosen_cell_id)
+                cell.status = LockerCellStatus.RESERVED
+                await db.commit()
+            with patch("backend.routers.admin.rentals.reserve_cell_with_pin") as reserve:
+                conflict = await client.post(url, json=payload)
+                self.assertEqual(conflict.status_code, 409, conflict.text)
+                reserve.assert_not_called()
+            self.assertEqual((await self._detail())["rental"]["status"], "active")
+
+            async with SessionLocal() as db:
+                cell = await db.get(LockerCell, chosen_cell_id)
+                cell.status = LockerCellStatus.OCCUPIED
+                await db.commit()
+            with patch.object(settings, "ESI_DEV_STUB", False), patch(
+                "backend.utils.esi_client.is_machine_online", return_value=True,
+            ), patch("backend.utils.esi_client._esi_post", return_value={}) as esi_post:
+                response = await client.post(url, json=payload)
+                self.assertEqual(response.status_code, 200, response.text)
+                duplicate = await client.post(url, json=payload)
+                self.assertEqual(duplicate.status_code, 409, duplicate.text)
+                self.assertEqual(esi_post.await_count, 1)
+                self.assertEqual(esi_post.await_args.args, ("/set-cell/LOCKER-1/B14",))
+
+        async with SessionLocal() as db:
+            rental = await db.get(Rental, self.rental_id)
+            unit = await db.get(InventoryUnit, self.unit_id)
+            chosen_cell = await db.get(LockerCell, chosen_cell_id)
+            original_cell = await db.get(LockerCell, self.cell_id)
+            attempt = await db.scalar(select(ReturnRequest).where(ReturnRequest.rental_id == rental.id))
+            audit = await db.scalar(select(AdminAuditEvent).where(AdminAuditEvent.resource_id == rental.id))
+            self.assertIsNone(attempt)
+            self.assertEqual(rental.status, RentalStatus.COMPLETED)
+            self.assertEqual(rental.return_locker_id, self.locker_id)
+            self.assertEqual(rental.inventory_unit_id, self.unit_id)
+            self.assertEqual(unit.status, InventoryStatus.AVAILABLE)
+            self.assertEqual(unit.locker_cell_id, chosen_cell_id)
+            self.assertEqual(chosen_cell.status, LockerCellStatus.OCCUPIED)
+            self.assertEqual(original_cell.status, LockerCellStatus.OCCUPIED)
+            self.assertEqual(audit.payload_json["inventoryUnitId"], str(self.unit_id))
+            self.assertEqual(audit.payload_json["cellId"], str(chosen_cell_id))
 
     # --- Блок «Фото при возврате» ---------------------------------------
 
