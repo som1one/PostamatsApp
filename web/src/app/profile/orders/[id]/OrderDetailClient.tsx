@@ -60,6 +60,9 @@ import { isRentalFinished } from "@/shared/rentalStatus";
 import { ReturnFlow } from "./ReturnFlow";
 import {
   applyConfirmReturnResult,
+  clearReturnDraft,
+  getSessionDraftStorage,
+  isPast,
   mergeRentalDetailIntoListItem,
   type ConfirmReturnResult,
 } from "./returnFlowState";
@@ -257,14 +260,7 @@ function OrderDetailContent({ id }: { id: string }) {
   const [showGetPinDialog, setShowGetPinDialog] = useState(false);
   // Cancel rental before pickup (starts tomorrow+)
   const [showCancelRentalDialog, setShowCancelRentalDialog] = useState(false);
-  // Ответ return-request: запасной источник PIN и ячейки, пока список аренд
-  // не догнал. Основной источник — returnRequest с бэка (переживает перезагрузку).
-  const [returnStart, setReturnStart] = useState<{
-    pin?: string | null;
-    cellLabel?: string | null;
-    lockerName?: string | null;
-    expiresAt?: string | null;
-  } | null>(null);
+  const [returnRetryVersion, setReturnRetryVersion] = useState(0);
   // ── Продление аренды ───────────────────────────────────────
   const [showExtendDialog, setShowExtendDialog] = useState(false);
   const [extensionOptions, setExtensionOptions] = useState<RentalExtensionOptions | null>(null);
@@ -291,7 +287,11 @@ function OrderDetailContent({ id }: { id: string }) {
         const rentals = await fetchRentals();
         const listItem = rentals.find((r) => r.id === id);
         if (listItem) {
-          setOrder({ type: "rental", data: listItem, detail: rentalDetail });
+          setOrder({
+            type: "rental",
+            data: mergeRentalDetailIntoListItem(listItem, rentalDetail),
+            detail: rentalDetail,
+          });
         } else {
           // Build a minimal list item from detail
           setOrder({
@@ -299,6 +299,9 @@ function OrderDetailContent({ id }: { id: string }) {
             data: {
               id: rentalDetail.id,
               status: rentalDetail.status,
+              cancelReason: rentalDetail.cancelReason,
+              returnRequest: rentalDetail.returnRequest,
+              returnReport: rentalDetail.returnReport,
               startsAt: rentalDetail.startsAt,
               pickupExpiresAt: rentalDetail.pickupExpiresAt,
               plannedEndAt: rentalDetail.plannedEndAt,
@@ -349,6 +352,15 @@ function OrderDetailContent({ id }: { id: string }) {
     }, 60_000);
     return () => window.clearInterval(timer);
   }, []);
+
+  const returnCodeExpiresAt = order?.type === "rental" ? order.data.returnRequest?.expiresAt : null;
+  useEffect(() => {
+    if (!returnCodeExpiresAt) return;
+    const remaining = Date.parse(returnCodeExpiresAt) - Date.now();
+    if (!Number.isFinite(remaining)) return;
+    const timer = window.setTimeout(() => setNowMs(Date.now()), Math.max(0, remaining + 1));
+    return () => window.clearTimeout(timer);
+  }, [returnCodeExpiresAt]);
 
   // Обратный отсчёт для кнопки «Открыть» в подтверждении: пока > 0,
   // кнопка остаётся заблокированной, чтобы пользователь успел подойти
@@ -509,23 +521,19 @@ function OrderDetailContent({ id }: { id: string }) {
     }
   }
 
-  async function handleReturn(rentalId: string) {
+  async function handleReturn(rentalId: string, retryExpired = false) {
+    if (retryExpired && !window.confirm("Товар ещё у вас и вы не клали его в ячейку?")) {
+      return;
+    }
     setBusy(true);
     setMessage("");
     setError("");
     try {
-      const result = await requestRentalReturn(rentalId);
-      // Бэкенд отдаёт заявку целиком (постамат, срок кода), тип знает не всё.
-      const started = result.return as typeof result.return & {
-        lockerName?: string | null;
-        expiresAt?: string | null;
-      };
-      setReturnStart({
-        pin: started.pin,
-        cellLabel: started.cellLabel,
-        lockerName: started.lockerName,
-        expiresAt: started.expiresAt,
-      });
+      const { return: started } = await requestRentalReturn(rentalId, undefined, retryExpired);
+      if (retryExpired) {
+        clearReturnDraft(getSessionDraftStorage(), rentalId);
+        setReturnRetryVersion((version) => version + 1);
+      }
       // Ячейка уже зарезервирована и PIN выдан — показываем степпер сразу, не
       // дожидаясь перечитывания заказа: на слабой сети у постамата оно может
       // не пройти, а опрос степпера догонит статус сам.
@@ -533,9 +541,11 @@ function OrderDetailContent({ id }: { id: string }) {
         current && current.type === "rental" && current.data.id === rentalId
           ? {
               type: "rental",
-              data: { ...current.data, status: "return_in_progress" },
+              data: {
+                ...current.data, status: "return_in_progress", cancelReason: null, returnRequest: started,
+              },
               detail: current.detail
-                ? { ...current.detail, status: "return_in_progress" }
+                ? { ...current.detail, status: "return_in_progress", cancelReason: null, returnRequest: started }
                 : current.detail,
             }
           : current,
@@ -544,7 +554,13 @@ function OrderDetailContent({ id }: { id: string }) {
       // степпер возврата, а дверцу закрывать можно только после фото.
       await load({ silent: true });
     } catch (err) {
-      if (err instanceof ApiError && err.code === "LOCKER_OFFLINE") {
+      if (err instanceof ApiError && err.code === "RETURN_REVIEW_REQUIRED") {
+        setError("Сначала нужно проверить ячейку. Если товар уже внутри, дождитесь подтверждения возврата.");
+        await load({ silent: true });
+      } else if (err instanceof ApiError && err.code === "RETURN_PIN_EXPIRED") {
+        setNowMs(Date.now());
+        setError("Срок кода истёк. Если товар ещё у вас, получите новый код в заказе.");
+      } else if (err instanceof ApiError && err.code === "LOCKER_OFFLINE") {
         setError("Постамат сейчас офлайн. Попробуйте позже.");
       } else if (err instanceof ApiError && err.code === "RETURN_CELL_NOT_AVAILABLE") {
         setError("В постамате нет свободных ячеек для возврата. Попробуйте позже.");
@@ -856,7 +872,13 @@ function OrderDetailContent({ id }: { id: string }) {
   const coverUrl = isReservation
     ? resolvePublicAssetUrl(order.detail?.product?.coverUrl || order.data.product.coverUrl)
     : resolvePublicAssetUrl(order.data.product.coverUrl);
-  const status = isReservation ? order.data.status : order.data.status;
+  const status = order.data.status;
+  const expiredReturn = !isReservation && (
+    (status === "return_in_progress" && isPast(order.data.returnRequest?.expiresAt, nowMs))
+    || (status === "incident" && order.data.cancelReason === "return_timeout")
+  );
+  const returnUnderReview = !isReservation && status === "incident"
+    && order.data.cancelReason === "return_needs_review";
 
   return (
     <>
@@ -877,15 +899,32 @@ function OrderDetailContent({ id }: { id: string }) {
       <div className="order-detail-layout">
         {/* Main info panel */}
         <Surface className="detail-panel order-detail-card">
-          {/* Возврат с фото: у постамата клиенту нужен PIN и камера, а не
-              обложка товара — поэтому блок первым в карточке. После
-              подтверждения на его месте остаётся квитанция возврата. */}
+          {expiredReturn || returnUnderReview ? (
+            <section className="rental-deadline rental-deadline-warn">
+              <Clock3 size={18} aria-hidden="true" />
+              <div>
+                <strong>{expiredReturn ? "Срок кода возврата истёк" : "Проверяем возврат"}</strong>
+                <p>{expiredReturn
+                  ? "Если товар ещё у вас, получите новый код. Если он уже в ячейке, дождитесь подтверждения."
+                  : "Возврат ещё не подтверждён. Статус обновится после проверки ячейки."}</p>
+                {expiredReturn ? (
+                  <button
+                    className="button button-secondary"
+                    type="button"
+                    disabled={busy}
+                    onClick={() => handleReturn(order.data.id, true)}
+                  >
+                    Получить новый код
+                  </button>
+                ) : null}
+              </div>
+            </section>
+          ) : null}
           {!isReservation ? (
             <ReturnFlow
-              key={order.data.id}
+              key={`${order.data.id}-${returnRetryVersion}`}
               rental={order.data}
               detail={order.detail}
-              localRequest={returnStart}
               onDetail={handleReturnDetail}
               onConfirmed={handleReturnConfirmed}
               onRefresh={refreshReturnSilently}

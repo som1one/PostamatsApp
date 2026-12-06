@@ -84,6 +84,7 @@ export type ReturnClosedNotice = { tone: "neutral" | "ok" | "warn"; title: strin
 export function describeReturnClosed(
   previousMode: ReturnFlowMode,
   status: string,
+  cancelReason?: string | null,
 ): ReturnClosedNotice | null {
   if (previousMode === "late") {
     return {
@@ -103,6 +104,9 @@ export function describeReturnClosed(
     };
   }
   if (status === "incident") {
+    if (cancelReason === "return_timeout" || cancelReason === "return_needs_review") {
+      return null; // Карточка заказа показывает сообщение и доступное действие.
+    }
     return {
       tone: "warn",
       title: "Возврат не подтвердился",
@@ -179,6 +183,7 @@ export function mergeRentalDetailIntoListItem(
   return {
     ...item,
     status: detail.status,
+    cancelReason: detail.cancelReason === undefined ? item.cancelReason : detail.cancelReason,
     pickupPin: detail.pickupPin ?? item.pickupPin,
     startsAt: detail.startsAt ?? item.startsAt,
     pickupExpiresAt: detail.pickupExpiresAt ?? item.pickupExpiresAt,
@@ -336,6 +341,10 @@ function tooManyMessage(maxPhotos: number) {
 }
 
 const CONFIRM_MESSAGES: Record<string, { message: string; photoProblem?: boolean; refresh?: boolean }> = {
+  RETURN_REQUEST_CHANGED: {
+    message: "Код возврата уже обновился. Проверьте текущий код в заказе.",
+    refresh: true,
+  },
   RETURN_PHOTO_INVALID: {
     message: "Одно из фото не подошло. Удалите его, сделайте снимок заново и отправьте ещё раз.",
     photoProblem: true,

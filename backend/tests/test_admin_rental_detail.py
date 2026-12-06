@@ -49,6 +49,7 @@ from backend.models.enums import (  # noqa: E402
     VerificationStatus,
 )
 from backend.models.inventory_unit import InventoryUnit  # noqa: E402
+from backend.models.inventory_movement import InventoryMovement  # noqa: E402
 from backend.models.locker_cell import LockerCell  # noqa: E402
 from backend.models.locker_location import LockerLocation  # noqa: E402
 from backend.models.media_file import MediaFile  # noqa: E402
@@ -409,6 +410,55 @@ class AdminRentalDetailTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["data"]["rental"]["status"], "overdue")
             rental = await db.get(Rental, self.rental_id)
             self.assertEqual(rental.overdue_started_at.replace(tzinfo=timezone.utc), planned_end_at)
+
+    async def test_confirm_returned_places_the_unit_back_in_the_return_cell(self):
+        attempt_id = await self._time_out_return(self.now + timedelta(hours=2))
+        async with SessionLocal() as db:
+            unit = await db.get(InventoryUnit, self.unit_id)
+            unit.locker_cell_id = None
+            await db.commit()
+        detail = await self._detail()
+        self.assertEqual(detail["manualReturn"]["requestId"], str(attempt_id))
+        self.assertEqual(detail["manualReturn"]["cellLabel"], "A12")
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            url = f"/api/admin/rentals/{self.rental_id}/confirm-returned"
+            stale = await client.post(f"{url}/{uuid4()}")
+            self.assertEqual(stale.status_code, 409, stale.text)
+            with patch.object(settings, "ESI_DEV_STUB", False), patch(
+                "backend.utils.esi_client.is_machine_online", return_value=False,
+            ):
+                offline = await client.post(f"{url}/{attempt_id}")
+                self.assertEqual(offline.status_code, 502, offline.text)
+            self.assertEqual((await self._detail())["rental"]["status"], "incident")
+            with patch.object(settings, "ESI_DEV_STUB", False), patch(
+                "backend.utils.esi_client.is_machine_online", return_value=True,
+            ), patch("backend.utils.esi_client._esi_post", return_value={}) as esi_post:
+                response = await client.post(f"{url}/{attempt_id}")
+                self.assertEqual(response.status_code, 200, response.text)
+                duplicate = await client.post(f"{url}/{attempt_id}")
+                self.assertEqual(duplicate.status_code, 409, duplicate.text)
+            self.assertEqual(esi_post.await_count, 1)
+            self.assertEqual(esi_post.await_args.args, ("/set-cell/LOCKER-1/A12",))
+            self.assertNotEqual(esi_post.await_args.kwargs["payload"]["pin"], "4821")
+
+        async with SessionLocal() as db:
+            rental = await db.get(Rental, self.rental_id)
+            unit = await db.get(InventoryUnit, self.unit_id)
+            cell = await db.get(LockerCell, self.cell_id)
+            attempt = await db.get(ReturnRequest, attempt_id)
+            movement = await db.scalar(select(InventoryMovement).where(
+                InventoryMovement.inventory_unit_id == self.unit_id,
+                InventoryMovement.reason == "admin_confirm_return",
+            ))
+            self.assertEqual(rental.status, RentalStatus.COMPLETED)
+            self.assertIsNone(rental.cancel_reason)
+            self.assertEqual(rental.return_locker_id, self.locker_id)
+            self.assertEqual(attempt.status, ReturnRequestStatus.COMPLETED)
+            self.assertEqual(unit.status, InventoryStatus.AVAILABLE)
+            self.assertEqual(unit.locker_cell_id, cell.id)
+            self.assertEqual(cell.status, LockerCellStatus.OCCUPIED)
+            self.assertEqual(movement.performed_by_admin_id, self.admin_id)
 
     # --- Блок «Фото при возврате» ---------------------------------------
 

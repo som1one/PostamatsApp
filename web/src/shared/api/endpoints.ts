@@ -1,5 +1,6 @@
 import { requestEnvelope, requestJson, requestWithAuth } from "./client";
 import type {
+  ActiveReturnRequest,
   AppUser,
   BonusAccount,
   CaptchaChallenge,
@@ -500,19 +501,10 @@ export async function cancelReservation(reservationId: string) {
   });
 }
 
-export async function requestRentalReturn(rentalId: string, lockerId?: string) {
-  return requestWithAuth<{
-    return: {
-      rentalId: string;
-      status: string;
-      lockerId: string;
-      cellLabel?: string;
-      pin?: string;
-      instructions?: string;
-    };
-  }>(`/me/rentals/${rentalId}/return-request`, {
+export async function requestRentalReturn(rentalId: string, lockerId?: string, retryExpired = false) {
+  return requestWithAuth<{ return: ActiveReturnRequest }>(`/me/rentals/${rentalId}/return-request`, {
     method: "POST",
-    body: lockerId ? { lockerId } : {},
+    body: { lockerId, ...(retryExpired ? { retryExpired } : {}) },
   });
 }
 
@@ -564,6 +556,7 @@ export async function confirmRentalPickup(rentalId: string) {
 export const RETURN_PHOTO_UPLOAD_KIND = "condition_photo_after";
 
 export type ConfirmRentalReturnPayload = {
+  returnRequestId?: string;
   /** fileId из presign с kind RETURN_PHOTO_UPLOAD_KIND, уже залитые PUT-ом. */
   photoFileIds?: string[];
   note?: string;

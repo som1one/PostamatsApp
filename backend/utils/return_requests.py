@@ -1,8 +1,9 @@
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from backend.core.settings import settings
 from backend.models.enums import (
@@ -20,12 +21,66 @@ from backend.models.rental_event import RentalEvent
 from backend.models.return_request import ReturnRequest
 from backend.utils.bonus_ledger import accrue_rental_bonus
 from backend.utils.inventory_tracking import add_inventory_movement
+from backend.utils.reservation_utils import ensure_utc
 
 ACTIVE_RETURN_REQUEST_STATUSES: tuple[ReturnRequestStatus, ...] = (
     ReturnRequestStatus.CREATED,
     ReturnRequestStatus.LOCKER_OPENED,
     ReturnRequestStatus.AWAITING_CLOSE,
 )
+RETURN_TIMEOUT = "return_timeout"
+RETURN_NEEDS_REVIEW = "return_needs_review"
+RETURN_INCIDENT_REASONS = (RETURN_TIMEOUT, RETURN_NEEDS_REVIEW)
+
+
+def claimed_return_cells(*, excluding_rental_id: UUID | None = None):
+    """Ячейки, куда ещё может вернуться товар или где его нужно проверить."""
+    later = aliased(ReturnRequest)
+    superseded = select(later.id).where(
+        later.requested_at > ReturnRequest.requested_at,
+        or_(later.rental_id == ReturnRequest.rental_id, later.cell_id == ReturnRequest.cell_id),
+    ).exists()
+    stmt = select(ReturnRequest.cell_id).join(Rental, Rental.id == ReturnRequest.rental_id).where(
+        or_(
+            ReturnRequest.status.in_(ACTIVE_RETURN_REQUEST_STATUSES),
+            and_(
+                Rental.status == RentalStatus.INCIDENT,
+                Rental.cancel_reason.in_(RETURN_INCIDENT_REASONS),
+                ReturnRequest.status == ReturnRequestStatus.FAILED,
+                ReturnRequest.failure_reason.in_(RETURN_INCIDENT_REASONS),
+                ~superseded,
+            ),
+        )
+    )
+    if excluding_rental_id is not None:
+        stmt = stmt.where(ReturnRequest.rental_id != excluding_rental_id)
+    return stmt
+
+
+async def get_latest_return_request(db: AsyncSession, rental_id: UUID) -> ReturnRequest | None:
+    return await db.scalar(
+        select(ReturnRequest)
+        .where(ReturnRequest.rental_id == rental_id)
+        .order_by(ReturnRequest.requested_at.desc(), ReturnRequest.created_at.desc())
+        .limit(1)
+    )
+
+
+def return_cell_was_opened(request: ReturnRequest, cell: LockerCell | None) -> bool:
+    return (
+        request.opened_at is not None
+        or request.status in (ReturnRequestStatus.LOCKER_OPENED, ReturnRequestStatus.AWAITING_CLOSE)
+        or (
+            cell is not None
+            and (
+                cell.status == LockerCellStatus.OPENED
+                or (
+                    cell.last_opened_at is not None
+                    and ensure_utc(cell.last_opened_at) >= ensure_utc(request.requested_at)
+                )
+            )
+        )
+    )
 
 
 def generate_return_deadline(now: datetime | None = None) -> datetime:
@@ -98,30 +153,25 @@ async def fail_return_request(
     reason: str,
     source: RentalEventSource = RentalEventSource.SYSTEM,
 ) -> None:
-    now = datetime.now(timezone.utc)
     rental = await db.get(Rental, request.rental_id)
     unit = await db.get(InventoryUnit, rental.inventory_unit_id) if rental else None
     cell = await db.get(LockerCell, request.cell_id)
 
-    if request.status == ReturnRequestStatus.FAILED:
+    if request.status not in ACTIVE_RETURN_REQUEST_STATUSES:
         return
 
+    if reason == RETURN_TIMEOUT and return_cell_was_opened(request, cell):
+        reason = RETURN_NEEDS_REVIEW
     prev_rental_status = rental.status if rental else None
     request.status = ReturnRequestStatus.FAILED
     request.failure_reason = reason
-    request.closed_at = request.closed_at or now
     if rental is not None and rental.status == RentalStatus.RETURN_IN_PROGRESS:
         rental.status = RentalStatus.INCIDENT
         rental.cancel_reason = reason
     if unit is not None:
         unit.status = InventoryStatus.RETURN_PENDING
-    if cell is not None and cell.status in (
-        LockerCellStatus.RESERVED,
-        LockerCellStatus.OPENED,
-    ):
-        cell.status = LockerCellStatus.VACANT
-        cell.last_closed_at = now
-        cell.last_event_at = now
+    if cell is not None and cell.status == LockerCellStatus.VACANT:
+        cell.status = LockerCellStatus.RESERVED
 
     if rental is not None:
         db.add(
@@ -145,9 +195,14 @@ async def complete_return_request(
     request: ReturnRequest,
     provider_event_id: str | None,
     source: RentalEventSource,
+    ready_by_admin_id: UUID | None = None,
 ) -> tuple[Rental | None, InventoryUnit | None]:
     now = datetime.now(timezone.utc)
-    rental = await db.get(Rental, request.rental_id)
+    if source == RentalEventSource.LOCKER_WEBHOOK:
+        rental = await db.get(Rental, request.rental_id, with_for_update=True, populate_existing=True)
+        await db.refresh(request)
+    else:
+        rental = await db.get(Rental, request.rental_id)
     if rental is None:
         return None, None
     unit = await db.get(InventoryUnit, rental.inventory_unit_id)
@@ -156,6 +211,11 @@ async def complete_return_request(
 
     if request.status == ReturnRequestStatus.COMPLETED:
         return rental, unit
+    if ready_by_admin_id is None and (
+        rental.status != RentalStatus.RETURN_IN_PROGRESS
+        or request.status not in ACTIVE_RETURN_REQUEST_STATUSES
+    ):
+        return None, None
 
     prev_rental_status = rental.status
     prev_unit_status = unit.status if unit is not None else None
@@ -167,7 +227,7 @@ async def complete_return_request(
 
     request.status = ReturnRequestStatus.COMPLETED
     request.provider_event_id = provider_event_id
-    request.closed_at = request.closed_at or now
+    request.closed_at = now if ready_by_admin_id is not None else request.closed_at or now
     request.completed_at = now
 
     rental.status = RentalStatus.COMPLETED
@@ -177,8 +237,13 @@ async def complete_return_request(
     rental.cancel_reason = None
 
     if unit is not None:
-        unit.status = InventoryStatus.AWAITING_CONFIRMATION
+        unit.status = (
+            InventoryStatus.AVAILABLE if ready_by_admin_id is not None
+            else InventoryStatus.AWAITING_CONFIRMATION
+        )
         unit.locker_cell_id = request.cell_id
+        if ready_by_admin_id is not None:
+            unit.last_check_at = now
 
     if cell is not None:
         cell.status = LockerCellStatus.OCCUPIED
@@ -194,8 +259,9 @@ async def complete_return_request(
             from_cell_id=prev_cell_id,
             to_cell_id=request.cell_id,
             from_status=prev_unit_status,
-            to_status=InventoryStatus.AWAITING_CONFIRMATION,
-            reason="return_awaiting_confirmation",
+            to_status=unit.status,
+            reason="admin_confirm_return" if ready_by_admin_id is not None else "return_awaiting_confirmation",
+            performed_by_admin_id=ready_by_admin_id,
         )
 
     db.add(

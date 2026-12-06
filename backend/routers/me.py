@@ -4,7 +4,7 @@ from typing import NoReturn
 from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.database import get_db
@@ -40,7 +40,9 @@ from backend.utils.esi_client import (
 from backend.utils.inventory_tracking import add_inventory_movement
 from backend.utils.return_requests import (
     ACTIVE_RETURN_REQUEST_STATUSES,
+    RETURN_INCIDENT_REASONS,
     complete_return_request,
+    get_latest_return_request,
 )
 from backend.utils.return_photos import (
     RETURN_PHOTOS_MAX,
@@ -181,6 +183,8 @@ def _build_verification_notification(
 _RETURN_REQUEST_ERRORS: dict[str, tuple[int, str]] = {
     "INVALID_RENTAL_STATUS": (409, "INVALID_RENTAL_STATUS"),
     "RETURN_ALREADY_IN_PROGRESS": (409, "RETURN_ALREADY_IN_PROGRESS"),
+    "RETURN_PIN_EXPIRED": (409, "RETURN_PIN_EXPIRED"),
+    "RETURN_REVIEW_REQUIRED": (409, "RETURN_REVIEW_REQUIRED"),
     "LOCKER_NOT_FOUND": (404, "LOCKER_NOT_FOUND"),
     "LOCKER_OFFLINE": (409, "LOCKER_OFFLINE"),
     "RETURN_LOCKER_DIFFERENT_CITY": (409, "RETURN_LOCKER_DIFFERENT_CITY"),
@@ -735,7 +739,16 @@ async def list_my_rentals(
         group = _RENTAL_STATUS_GROUPS.get(status)
         if group is None:
             raise HTTPException(status_code=400, detail="INVALID_STATUS_FILTER")
-        filters.append(Rental.status.in_(group))
+        return_incident = and_(
+            Rental.status == RentalStatus.INCIDENT,
+            func.coalesce(Rental.cancel_reason, "").in_(RETURN_INCIDENT_REASONS),
+        )
+        status_filter = Rental.status.in_(group)
+        if status == "active":
+            status_filter = or_(status_filter, return_incident)
+        elif status == "cancelled":
+            status_filter = and_(status_filter, ~return_incident)
+        filters.append(status_filter)
 
     total = (
         await db.scalar(select(func.count()).select_from(Rental).where(*filters)) or 0
@@ -825,9 +838,7 @@ async def request_rental_return(
 ):
     user = await get_current_client_user(request, db)
 
-    rental = (
-        await db.execute(select(Rental).where(Rental.id == rental_id))
-    ).scalar_one_or_none()
+    rental = await db.get(Rental, rental_id, with_for_update=True, populate_existing=True)
     if rental is None:
         raise HTTPException(status_code=404, detail="RENTAL_NOT_FOUND")
     if rental.user_id != user.id:
@@ -836,7 +847,9 @@ async def request_rental_return(
     return_locker_id = payload.lockerId or rental.return_locker_id or rental.pickup_locker_id
 
     try:
-        result = await start_rental_return(db, rental=rental, return_locker_id=return_locker_id)
+        result = await start_rental_return(
+            db, rental=rental, return_locker_id=return_locker_id, retry_expired=payload.retryExpired,
+        )
     except ReturnRequestError as exc:
         mapped = _RETURN_REQUEST_ERRORS.get(
             exc.code,
@@ -1507,6 +1520,11 @@ async def confirm_return(
     note = normalize_return_note(payload.note)
     if len(photo_file_ids) > RETURN_PHOTOS_MAX:
         raise HTTPException(status_code=400, detail="RETURN_PHOTOS_TOO_MANY")
+
+    if payload.returnRequestId is not None:
+        latest_request = await get_latest_return_request(db, rental.id)
+        if latest_request is None or latest_request.id != payload.returnRequestId:
+            raise HTTPException(status_code=409, detail="RETURN_REQUEST_CHANGED")
 
     if rental.status == RentalStatus.COMPLETED:
         return await _attach_late_return_photos(

@@ -264,9 +264,10 @@ class EsiInventoryFlowTests(unittest.IsolatedAsyncioTestCase):
             request = await db.get(ReturnRequest, request_id)
 
             self.assertEqual(request.status, ReturnRequestStatus.FAILED)
+            self.assertEqual(request.failure_reason, "return_needs_review")
             self.assertEqual(rental.status, RentalStatus.INCIDENT)
             self.assertEqual(unit.status, InventoryStatus.RETURN_PENDING)
-            self.assertEqual(cell.status, LockerCellStatus.VACANT)
+            self.assertEqual(cell.status, LockerCellStatus.OPENED)
 
     async def test_reconcile_completes_return_when_snapshot_cell_assigned(self):
         ids = await self._seed_rental_graph(

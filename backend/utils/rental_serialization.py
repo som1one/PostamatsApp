@@ -201,6 +201,7 @@ async def serialize_rental_detail(
         "rental": {
             "id": str(rental.id),
             "status": rental.status.value,
+            "cancelReason": rental.cancel_reason,
             "pickupPin": rental.pickup_pin,
             "startsAt": rental.starts_at.isoformat() if rental.starts_at else None,
             "pickupExpiresAt": (

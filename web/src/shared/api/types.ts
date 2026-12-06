@@ -354,6 +354,7 @@ export type RentalListItem = {
 export type RentalDetail = {
   id: string;
   status: string;
+  cancelReason?: string | null;
   pickupPin?: string | null;
   startsAt?: string | null;
   pickupExpiresAt?: string | null;

@@ -24,6 +24,7 @@ from backend.models.product import Product
 from backend.models.product_category import ProductCategory
 from backend.models.rental import Rental
 from backend.models.rental_event import RentalEvent
+from backend.models.return_request import ReturnRequest
 from backend.models.user import User
 from backend.routers.admin.auth import get_current_admin
 from backend.schemas.admin_panel_schemas import (
@@ -48,6 +49,7 @@ from backend.utils.return_photos import (
     load_return_report_views,
     serialize_admin_return_report,
 )
+from backend.utils.return_requests import claimed_return_cells
 
 router = APIRouter(prefix="/api/admin/inventory", tags=["admin-inventory"])
 
@@ -450,7 +452,7 @@ async def place_product_in_cell(
 ):
     admin, _ = await get_current_admin(request, db)
 
-    cell = await db.get(LockerCell, cell_id)
+    cell = await db.get(LockerCell, cell_id, with_for_update=True)
     if cell is None:
         raise HTTPException(status_code=404, detail="Ячейка не найдена")
     locker = await db.get(LockerLocation, cell.locker_id)
@@ -470,7 +472,9 @@ async def place_product_in_cell(
     ).scalar_one_or_none()
     if existing_in_cell is not None or cell.status == LockerCellStatus.OCCUPIED:
         raise HTTPException(status_code=409, detail="Ячейка уже занята")
-    if cell.status == LockerCellStatus.RESERVED:
+    if cell.status == LockerCellStatus.RESERVED or await db.scalar(
+        claimed_return_cells().where(ReturnRequest.cell_id == cell.id).limit(1)
+    ):
         raise HTTPException(
             status_code=409, detail="Ячейка зарезервирована под аренду"
         )

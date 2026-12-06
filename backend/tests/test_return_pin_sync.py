@@ -19,7 +19,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from unittest.mock import AsyncMock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 from sqlalchemy import select
@@ -63,6 +63,7 @@ from backend.models.return_request import ReturnRequest  # noqa: E402
 from backend.models.user import User  # noqa: E402
 from backend.utils.auth_utils import create_access_token  # noqa: E402
 from backend.utils.esi_reconcile import reconcile_esi_and_returns  # noqa: E402
+from backend.utils.return_requests import fail_return_request  # noqa: E402
 
 test_engine = create_async_engine(TEST_DB_URL, echo=False)
 TestSessionLocal = async_sessionmaker(
@@ -253,14 +254,74 @@ class ReturnRequestWritesPinTests(ReturnPinTestBase):
             "Authorization": f"Bearer {create_access_token(self.user_id, self.session_id)}"
         }
 
-    async def _request_return(self) -> httpx.Response:
+    async def _request_return(self, *, retry_expired: bool = False) -> httpx.Response:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             return await client.post(
                 f"/me/rentals/{self.rental_id}/return-request",
                 headers=self.auth_headers,
-                json={},
+                json={"retryExpired": True} if retry_expired else {},
             )
+
+    async def test_expired_code_is_replaced_once_in_the_same_cell(self):
+        esi_post = AsyncMock(return_value={})
+        snapshot = {"cells": {EXTERNAL_CELL_ID: {"state": "assigned", "open": False}}}
+        with patch("backend.utils.esi_client._esi_post", new=esi_post), patch(
+            "backend.utils.esi_client.is_machine_online", return_value=True,
+        ), patch("backend.utils.rental_return_flow.fetch_machine_snapshot", return_value=snapshot):
+            first = (await self._request_return()).json()["data"]["return"]
+            async with TestSessionLocal() as db:
+                attempt = await db.get(ReturnRequest, UUID(first["id"]))
+                attempt.deadline_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+                await db.commit()
+
+            response = await self._request_return(retry_expired=True)
+            self.assertEqual(response.status_code, 200, response.text)
+            second = response.json()["data"]["return"]
+            duplicate = await self._request_return(retry_expired=True)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                stale_confirmation = await client.post(
+                    f"/me/rentals/{self.rental_id}/confirm-return",
+                    headers=self.auth_headers,
+                    json={"returnRequestId": first["id"]},
+                )
+
+        self.assertEqual(duplicate.json()["data"]["return"], second)
+        self.assertEqual(stale_confirmation.status_code, 409, stale_confirmation.text)
+        self.assertIn("RETURN_REQUEST_CHANGED", stale_confirmation.text)
+        self.assertEqual(first["cellId"], second["cellId"])
+        self.assertNotEqual(first["pin"], second["pin"])
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual([payload["pin"] for _, payload in _set_cell_calls(esi_post)], [first["pin"], second["pin"]])
+        self.assertEqual(_opened_cell_paths(esi_post), [])
+        attempts = {str(attempt.id): attempt for attempt in await self._return_requests()}
+        self.assertEqual(attempts[first["id"]].status, ReturnRequestStatus.FAILED)
+        self.assertEqual(attempts[second["id"]].status, ReturnRequestStatus.CREATED)
+
+    async def test_retry_after_timeout_in_incident_checks_that_the_door_is_closed(self):
+        esi_post = AsyncMock(return_value={})
+        snapshot = {"cells": {EXTERNAL_CELL_ID: {"state": "assigned", "open": True}}}
+        with patch("backend.utils.esi_client._esi_post", new=esi_post), patch(
+            "backend.utils.esi_client.is_machine_online", return_value=True,
+        ), patch("backend.utils.rental_return_flow.fetch_machine_snapshot", return_value=snapshot):
+            first = (await self._request_return()).json()["data"]["return"]
+            async with TestSessionLocal() as db:
+                attempt = await db.get(ReturnRequest, UUID(first["id"]))
+                attempt.deadline_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+                await fail_return_request(db, request=attempt, reason="return_timeout")
+                await db.commit()
+
+            response = await self._request_return(retry_expired=True)
+            self.assertEqual(response.status_code, 409, response.text)
+            self.assertIn("RETURN_REVIEW_REQUIRED", response.text)
+            self.assertEqual(len(_set_cell_calls(esi_post)), 1)
+
+            snapshot["cells"][EXTERNAL_CELL_ID]["open"] = False
+            response = await self._request_return(retry_expired=True)
+            self.assertEqual(response.status_code, 409, response.text)
+            self.assertEqual(len(_set_cell_calls(esi_post)), 1)
+        self.assertEqual((await self._reload_rental()).cancel_reason, "return_needs_review")
+        self.assertEqual(_opened_cell_paths(esi_post), [])
 
     async def test_pin_is_written_to_locker_and_cell_is_not_opened(self):
         esi_post = AsyncMock(return_value={})

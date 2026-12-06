@@ -30,7 +30,14 @@ from backend.utils.esi_client import (
     sync_cell_state,
 )
 from backend.utils.reservation_utils import ensure_utc
-from backend.utils.return_requests import complete_return_request, fail_return_request
+from backend.utils.return_requests import (
+    ACTIVE_RETURN_REQUEST_STATUSES,
+    RETURN_TIMEOUT,
+    claimed_return_cells,
+    complete_return_request,
+    fail_return_request,
+    return_cell_was_opened,
+)
 from backend.utils.scheduler_loop import run_scheduler_loop
 
 logger = logging.getLogger(__name__)
@@ -186,43 +193,25 @@ async def _restore_forgotten_return_pins(
             await db.scalars(
                 select(ReturnRequest).where(
                     ReturnRequest.cell_id.in_(list(cell_by_id.keys())),
-                    ReturnRequest.status.in_(
-                        (
-                            ReturnRequestStatus.CREATED,
-                            ReturnRequestStatus.LOCKER_OPENED,
-                            ReturnRequestStatus.AWAITING_CLOSE,
-                        )
-                    ),
+                    ReturnRequest.status.in_(ACTIVE_RETURN_REQUEST_STATUSES),
                 )
             )
         ).all()
     )
 
-    active_statuses = (
-        ReturnRequestStatus.CREATED,
-        ReturnRequestStatus.LOCKER_OPENED,
-        ReturnRequestStatus.AWAITING_CLOSE,
-    )
     for request in requests:
         cell = cell_by_id.get(request.cell_id)
         if cell is None or not request.pin:
             continue
 
-        # Сессия без autoflush: выборка выше могла прийти из БД, а в памяти
-        # заявку уже уронил проход по дедлайнам в начале тика. Сверяемся с
-        # объектом, а не с тем, что было в базе на момент SELECT.
-        if request.status not in active_statuses:
-            continue
-
-        # Заявка уже протухла — её добьёт проход по дедлайнам, писать код
-        # в ячейку под мёртвый возврат незачем.
         if ensure_utc(request.deadline_at) <= now:
             continue
-
-        # Ячейку открывали после оформления возврата — товар, скорее всего,
-        # уже внутри, и ждём только события о закрытии.
-        if cell.last_opened_at is not None and ensure_utc(cell.last_opened_at) > ensure_utc(
-            request.requested_at
+        rental = await db.get(Rental, request.rental_id, with_for_update=True, populate_existing=True)
+        await db.refresh(request)
+        if (
+            rental is None or rental.status != RentalStatus.RETURN_IN_PROGRESS
+            or request.status not in ACTIVE_RETURN_REQUEST_STATUSES
+            or return_cell_was_opened(request, cell)
         ):
             continue
 
@@ -244,23 +233,21 @@ async def _restore_forgotten_return_pins(
 
         cell.status = LockerCellStatus.RESERVED
         cell.last_event_at = now
-        rental = await db.get(Rental, request.rental_id)
-        if rental is not None:
-            db.add(
-                RentalEvent(
-                    rental_id=rental.id,
-                    event_type="return_pin_restored",
-                    from_status=rental.status,
-                    to_status=rental.status,
-                    source=RentalEventSource.SYSTEM,
-                    payload_json={
-                        "returnRequestId": str(request.id),
-                        "cellId": str(cell.id),
-                        "externalCellId": cell.external_cell_id,
-                        "reason": "locker_reported_cell_vacant",
-                    },
-                )
+        db.add(
+            RentalEvent(
+                rental_id=rental.id,
+                event_type="return_pin_restored",
+                from_status=rental.status,
+                to_status=rental.status,
+                source=RentalEventSource.SYSTEM,
+                payload_json={
+                    "returnRequestId": str(request.id),
+                    "cellId": str(cell.id),
+                    "externalCellId": cell.external_cell_id,
+                    "reason": "locker_reported_cell_vacant",
+                },
             )
+        )
         logger.info(
             "Restored return PIN in cell %s for return request %s", cell.id, request.id
         )
@@ -271,24 +258,9 @@ async def reconcile_esi_and_returns() -> None:
     async with SessionLocal() as db:
         confirmation_notifications: list[tuple[Rental, InventoryUnit, LockerLocation, LockerCell]] = []
         active_requests_stmt = select(ReturnRequest).where(
-            ReturnRequest.status.in_(
-                (
-                    ReturnRequestStatus.CREATED,
-                    ReturnRequestStatus.LOCKER_OPENED,
-                    ReturnRequestStatus.AWAITING_CLOSE,
-                )
-            )
-        )
+            ReturnRequest.status.in_(ACTIVE_RETURN_REQUEST_STATUSES)
+        ).order_by(ReturnRequest.rental_id)
         active_requests = list((await db.scalars(active_requests_stmt)).all())
-
-        for request in active_requests:
-            if ensure_utc(request.deadline_at) <= now:
-                await fail_return_request(
-                    db,
-                    request=request,
-                    reason="return_timeout",
-                    source=RentalEventSource.SYSTEM,
-                )
 
         # Берём только постаматы реального ESI-провайдера. Сидовые/тестовые
         # точки (`seed`, `manual` и т.п.) не зарегистрированы у ESI, и для
@@ -299,13 +271,10 @@ async def reconcile_esi_and_returns() -> None:
             LockerLocation.external_provider == "esi",
         )
         lockers = list((await db.scalars(lockers_stmt)).all())
-        if not lockers:
-            await db.commit()
-            return
-
         # Ячейки, которые постамат считает свободными: кандидаты на возврат
         # забытого PIN (см. `_restore_forgotten_pickup_pins`).
         pin_restore_candidates: list[LockerCell] = []
+        claimed_cells = set((await db.scalars(claimed_return_cells())).all())
         snapshots_by_serial: dict[str, dict] = {}
         if not settings.ESI_DEV_STUB and settings.ESI_BASE_URL:
             try:
@@ -331,6 +300,7 @@ async def reconcile_esi_and_returns() -> None:
 
             if snapshot is None:
                 continue
+            snapshots_by_serial[serial] = snapshot
 
             locker.last_online_at = now
             # Игнорируем флаг 'online' в снапшоте ESI во избежание ложных блокировок.
@@ -352,7 +322,11 @@ async def reconcile_esi_and_returns() -> None:
                 open_flag = bool(cell_snapshot.get("open"))
                 mapped_status = _state_to_cell_status(cell_snapshot.get("state"), open_flag)
                 if mapped_status is not None:
-                    cell.status = mapped_status
+                    cell.status = (
+                        LockerCellStatus.RESERVED
+                        if mapped_status == LockerCellStatus.VACANT and cell.id in claimed_cells
+                        else mapped_status
+                    )
                 cell.last_event_at = now
                 if open_flag:
                     cell.last_opened_at = now
@@ -369,27 +343,30 @@ async def reconcile_esi_and_returns() -> None:
         await _restore_forgotten_pickup_pins(db, pin_restore_candidates, now)
         await _restore_forgotten_return_pins(db, pin_restore_candidates, now)
 
-        if not settings.ESI_DEV_STUB and settings.ESI_BASE_URL:
-            active_requests = list((await db.scalars(active_requests_stmt)).all())
-            for request in active_requests:
-                if request.status not in (
-                    ReturnRequestStatus.LOCKER_OPENED,
-                    ReturnRequestStatus.AWAITING_CLOSE,
-                ):
-                    continue
-                locker = await db.get(LockerLocation, request.locker_id)
-                cell = await db.get(LockerCell, request.cell_id)
-                if locker is None or cell is None or not locker.external_locker_id or not cell.external_cell_id:
-                    continue
-                snapshot = snapshots_by_serial.get(locker.external_locker_id)
-                if snapshot is None:
-                    continue
-                cell_snapshot = _snapshot_cells(snapshot).get(cell.external_cell_id)
-                if not cell_snapshot:
-                    continue
-                is_open = bool(cell_snapshot.get("open"))
+        for request in active_requests:
+            locker = await db.get(LockerLocation, request.locker_id)
+            cell = await db.get(LockerCell, request.cell_id)
+            snapshot = snapshots_by_serial.get(locker.external_locker_id, {}) if locker else {}
+            cell_snapshot = _snapshot_cells(snapshot).get(cell.external_cell_id, {}) if cell else {}
+            open_flag = cell_snapshot.get("open")
+            expired = ensure_utc(request.deadline_at) <= now
+            if not expired and open_flag is not True and not return_cell_was_opened(request, cell):
+                continue
+            rental = await db.get(Rental, request.rental_id, with_for_update=True, populate_existing=True)
+            await db.refresh(request)
+            if (
+                rental is None or rental.status != RentalStatus.RETURN_IN_PROGRESS
+                or request.status not in ACTIVE_RETURN_REQUEST_STATUSES
+            ):
+                continue
+
+            if return_cell_was_opened(request, cell) and request.opened_at is None:
+                request.opened_at = cell.last_opened_at if cell and cell.last_opened_at else now
+            if open_flag is False and request.status in (
+                ReturnRequestStatus.LOCKER_OPENED, ReturnRequestStatus.AWAITING_CLOSE,
+            ):
                 state = str(cell_snapshot.get("state") or "").strip().lower()
-                if not is_open and state in ("occupied", "assigned"):
+                if state in ("occupied", "assigned"):
                     rental, unit = await complete_return_request(
                         db,
                         request=request,
@@ -398,6 +375,9 @@ async def reconcile_esi_and_returns() -> None:
                     )
                     if rental is not None and unit is not None:
                         confirmation_notifications.append((rental, unit, locker, cell))
+                    continue
+            if expired:
+                await fail_return_request(db, request=request, reason=RETURN_TIMEOUT)
 
         await db.commit()
 

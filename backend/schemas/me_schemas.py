@@ -15,6 +15,7 @@ class RentalReturnRequestPayload(BaseModel):
     """Тело для запроса возврата. lockerId — если возврат в другой постамат; иначе используется точка выдачи."""
 
     lockerId: UUID | None = Field(default=None, description="Постамат для возврата")
+    retryExpired: bool = Field(default=False, description="Срок кода вышел, товар ещё у клиента")
 
 
 class RentalConfirmReturnPayload(BaseModel):
@@ -24,6 +25,7 @@ class RentalConfirmReturnPayload(BaseModel):
     а не схема — иначе клиент получил бы невнятный 422.
     """
 
+    returnRequestId: UUID | None = None
     photoFileIds: list[UUID] | None = Field(
         default=None,
         description="fileId из /uploads/presign с kind condition_photo_after, уже залитые PUT-ом",

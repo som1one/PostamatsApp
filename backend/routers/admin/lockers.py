@@ -50,6 +50,7 @@ from backend.utils.lockers_utils import (
     load_products_by_ids,
     serialize_locker_location,
 )
+from backend.utils.return_requests import claimed_return_cells
 
 router = APIRouter(prefix="/api/admin/lockers", tags=["admin-lockers"])
 
@@ -485,7 +486,7 @@ async def admin_assign_inventory_unit(
     admin, _ = await get_current_admin(request, db)
 
     locker = await db.get(LockerLocation, locker_id)
-    cell = await db.get(LockerCell, cell_id)
+    cell = await db.get(LockerCell, cell_id, with_for_update=True)
     if locker is None or cell is None or cell.locker_id != locker_id:
         raise HTTPException(status_code=404, detail="CELL_NOT_FOUND")
     await ensure_locker_in_scope(db, franchise_city_ids(admin), locker)
@@ -504,6 +505,8 @@ async def admin_assign_inventory_unit(
     if unit.locker_cell_id == cell.id:
         product = await db.get(Product, unit.product_id)
         return {"data": {"cell": _serialize_cell(cell, unit, product)}}
+    if await db.scalar(claimed_return_cells().where(ReturnRequest.cell_id == cell.id).limit(1)):
+        raise HTTPException(status_code=409, detail="Ячейка зарезервирована под возврат")
 
     prev_cell = await db.get(LockerCell, unit.locker_cell_id) if unit.locker_cell_id else None
     prev_locker_id = prev_cell.locker_id if prev_cell is not None else None

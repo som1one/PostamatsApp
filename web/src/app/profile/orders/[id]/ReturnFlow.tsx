@@ -38,7 +38,6 @@ import {
   presignUpload,
 } from "@/shared/api/endpoints";
 import type {
-  ActiveReturnRequest,
   RentalDetail,
   RentalListItem,
   ReturnReport,
@@ -99,16 +98,12 @@ type Shot = {
   error: string | null;
 };
 
-type LocalRequest = Partial<ActiveReturnRequest> | null;
-
 /** Куда вернуть фокус, когда элемент под ним исчез после действия. */
 type FocusTarget = "title" | "shoot" | "frame";
 
 export type ReturnFlowProps = {
   rental: RentalListItem;
   detail?: RentalDetail;
-  /** Ответ return-request из этой вкладки — запасной источник PIN, пока список не обновился. */
-  localRequest?: LocalRequest;
   /** Свежий detail из опроса: статус мог смениться, пока клиент у постамата. */
   onDetail: (detail: RentalDetail) => void;
   /** Возврат подтверждён (или фото досланы) — заказ нужно обновить. */
@@ -136,7 +131,6 @@ function isPendingShot(shot: Pick<Shot, "status">) {
 export function ReturnFlow({
   rental,
   detail,
-  localRequest,
   onDetail,
   onConfirmed,
   onRefresh,
@@ -144,7 +138,7 @@ export function ReturnFlow({
   const rentalId = rental.id;
   const [nowMs, setNowMs] = useState(() => Date.now());
   const maxPhotos = resolveMaxPhotos(rental.returnReport ?? detail?.returnReport);
-  const request = pickReturnRequest(rental.returnRequest, detail?.returnRequest, localRequest);
+  const request = pickReturnRequest(rental.returnRequest, detail?.returnRequest);
 
   // Черновик читаем один раз при монтировании: после камеры iOS Safari может
   // перезагрузить вкладку, а уже отправленные фото терять нельзя.
@@ -311,7 +305,7 @@ export function ReturnFlow({
     if (mode === "none") {
       // Степпер пропадает не молча: объясняем почему. Недоотправленные кадры
       // сбрасываем — к этому возврату их уже не приложить.
-      setClosedNotice(describeReturnClosed(previous, rental.status));
+      setClosedNotice(describeReturnClosed(previous, rental.status, rental.cancelReason));
       objectUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
       objectUrlsRef.current.clear();
       filesRef.current.clear();
@@ -344,7 +338,7 @@ export function ReturnFlow({
     if (mode === "late" && focusLost) {
       titleRef.current?.focus({ preventScroll: true });
     }
-  }, [mode, rental.status, finishedHere]);
+  }, [mode, rental.status, rental.cancelReason, finishedHere]);
 
   useEffect(() => {
     if (!focusRequest) {
@@ -700,6 +694,7 @@ export function ReturnFlow({
     let succeeded = false;
     try {
       const result = await confirmRentalReturn(rentalId, {
+        returnRequestId: rental.returnRequest?.id ?? detail?.returnRequest?.id,
         photoFileIds,
         note: trimmedNote || undefined,
       });
@@ -918,7 +913,7 @@ export function ReturnFlow({
   const expiresClock = formatClock(request.expiresAt);
   const timeLeft = formatTimeLeft(request.expiresAt, nowMs);
   const openSummary = [
-    request.pin ? `PIN ${request.pin}` : null,
+    request.pin && !expired ? `PIN ${request.pin}` : null,
     request.cellLabel ? `ячейка ${request.cellLabel}` : null,
   ]
     .filter(Boolean)
@@ -958,7 +953,9 @@ export function ReturnFlow({
           contentId={`${ids}-step-open`}
           onToggle={steps.open.state === "done" ? () => setShowOpenStep((value) => !value) : undefined}
         >
-          {request.pin ? (
+          {expired ? (
+            <p className="return-step-text">Если дверца уже открылась, положите товар в ячейку и завершите возврат.</p>
+          ) : request.pin ? (
             <div className="return-pin">
               <div className="return-pin-top">
                 <span className="return-pin-label">
@@ -991,11 +988,9 @@ export function ReturnFlow({
                     </span>
                   ) : null}
                   {expiresClock ? (
-                    <span className={`return-chip${expired ? " is-danger" : ""}`}>
+                    <span className="return-chip">
                       <Clock3 size={14} aria-hidden="true" />
-                      {expired
-                        ? "Срок кода истёк"
-                        : `до ${expiresClock}${timeLeft ? ` · ${timeLeft}` : ""}`}
+                      {`до ${expiresClock}${timeLeft ? ` · ${timeLeft}` : ""}`}
                     </span>
                   ) : null}
                 </div>
@@ -1006,9 +1001,11 @@ export function ReturnFlow({
               PIN-код ещё не пришёл. Обновите страницу через пару секунд.
             </p>
           )}
-          <p className="return-step-text">
-            Наберите код на клавиатуре постамата — дверца ячейки откроется.
-          </p>
+          {!expired ? (
+            <p className="return-step-text">
+              Наберите код на клавиатуре постамата — дверца ячейки откроется.
+            </p>
+          ) : null}
           {steps.open.state !== "done" ? (
             <button
               type="button"
