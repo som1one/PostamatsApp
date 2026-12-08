@@ -153,7 +153,7 @@
             <div class="section-top">
               <div>
                 <p class="section-kicker">Аренды</p>
-                <h2>Все аренды</h2>
+                <h2>Аренды и брони</h2>
               </div>
               <p id="rentals-total" class="section-meta">0 аренд</p>
             </div>
@@ -192,6 +192,33 @@
                 </label>
               </div>
             </div>
+
+            <article id="pending-reservations" class="surface hidden">
+              <div class="surface-head">
+                <h3 id="pending-reservations-heading">Брони до создания аренды</h3>
+                <div id="pending-reservations-pagination" class="section-top-actions hidden">
+                  <button type="button" class="ghost-button" id="pending-reservations-prev" aria-label="Предыдущая страница броней">Назад</button>
+                  <span id="pending-reservations-page" class="section-meta"></span>
+                  <button type="button" class="ghost-button" id="pending-reservations-next" aria-label="Следующая страница броней">Далее</button>
+                </div>
+              </div>
+              <div class="table-scroll">
+                <table class="data-table" aria-labelledby="pending-reservations-heading">
+                  <thead>
+                    <tr>
+                      <th>Пользователь</th>
+                      <th>Товар</th>
+                      <th>Постамат</th>
+                      <th>Статус</th>
+                      <th>Начало (МСК)</th>
+                      <th>План окончания (МСК)</th>
+                    </tr>
+                  </thead>
+                  <tbody id="pending-reservations-body"></tbody>
+                </table>
+              </div>
+              <div id="pending-reservations-empty" class="empty-state hidden">На этой странице больше нет броней.</div>
+            </article>
 
             <article class="surface table-surface">
               <div class="table-scroll">
@@ -1321,6 +1348,6 @@
 
     <div id="toast-stack" class="toast-stack" aria-live="assertive" aria-atomic="true"></div>
 
-    <script src="./app.js?v=40" defer></script>
+    <script src="./app.js?v=41" defer></script>
   </body>
 </html>

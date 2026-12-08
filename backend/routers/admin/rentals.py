@@ -52,7 +52,13 @@ from backend.utils.esi_client import (
     sync_cell_state,
 )
 from backend.utils.rental_return_flow import lock_return_cell_for_attempt
-from backend.utils.reservation_utils import calculate_paid_reservation_expires_at, ensure_utc, generate_pickup_pin
+from backend.utils.reservation_handover import ACTIVE_RESERVATION_STATUSES
+from backend.utils.reservation_utils import (
+    calculate_paid_reservation_expires_at,
+    calculate_planned_end_at,
+    ensure_utc,
+    generate_pickup_pin,
+)
 from backend.utils.return_photos import (
     load_latest_returned_rentals,
     load_return_report_views,
@@ -419,6 +425,62 @@ async def list_rentals(
     return {
         "data": {"rentals": items},
         "meta": {"page": page, "limit": limit, "total": total},
+    }
+
+
+@router.get("/pending-reservations")
+async def list_pending_reservations(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    city_id: UUID | None = Query(None),
+    locker_id: UUID | None = Query(None),
+    page: int = Query(1, ge=1),
+    limit: int = Query(50, ge=1, le=200),
+):
+    admin, _ = await get_current_admin(request, db)
+    scope_city_ids = franchise_city_ids(admin)
+    stmt = (
+        select(Reservation, User, Product, LockerLocation, City)
+        .join(User, Reservation.user_id == User.id)
+        .join(Product, Reservation.product_id == Product.id)
+        .join(LockerLocation, Reservation.locker_id == LockerLocation.id)
+        .join(City, LockerLocation.city_id == City.id)
+        .where(
+            Reservation.status.in_(ACTIVE_RESERVATION_STATUSES),
+            or_(
+                Reservation.expires_at > datetime.now(timezone.utc),
+                Reservation.status == ReservationStatus.PAYMENT_AUTHORIZED,
+            ),
+            ~select(Rental.id).where(Rental.reservation_id == Reservation.id).exists(),
+        )
+    )
+    if scope_city_ids is not None:
+        stmt = stmt.where(LockerLocation.city_id.in_(scope_city_ids))
+    elif city_id is not None:
+        stmt = stmt.where(LockerLocation.city_id == city_id)
+    if locker_id is not None:
+        stmt = stmt.where(Reservation.locker_id == locker_id)
+
+    stmt = stmt.order_by(Reservation.created_at.desc(), Reservation.id.desc())
+    rows = (await db.execute(stmt.offset((page - 1) * limit).limit(limit + 1))).all()
+    items = []
+    for reservation, user, product, locker, city in rows[:limit]:
+        starts_at = ensure_utc(reservation.pickup_at or reservation.created_at)
+        planned_end_at = calculate_planned_end_at(starts_at, reservation.duration_type, reservation.duration_value)
+        items.append(
+            {
+                "id": str(reservation.id),
+                "status": reservation.status.value,
+                "startsAt": starts_at.isoformat(),
+                "plannedEndAt": planned_end_at.isoformat(),
+                "user": {"id": str(user.id), "phone": user.phone, "name": _user_display_name(user)},
+                "product": {"id": str(product.id), "name": product.name},
+                "pickupLocker": {"id": str(locker.id), "name": locker.name, "cityName": city.name},
+            }
+        )
+    return {
+        "data": {"reservations": items},
+        "meta": {"page": page, "hasMore": len(rows) > limit},
     }
 
 

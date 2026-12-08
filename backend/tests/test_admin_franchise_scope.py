@@ -33,6 +33,7 @@ from backend.models.enums import (
     LockerCellStatus,
     LockerStatus,
     RentalStatus,
+    ReservationStatus,
     VerificationStatus,
 )
 from backend.models.inventory_movement import InventoryMovement
@@ -414,6 +415,73 @@ class AdminFranchiseScopeTests(unittest.IsolatedAsyncioTestCase):
             )
         ids = {item["id"] for item in response["data"]["rentals"]}
         self.assertEqual(ids, {str(self.rental_a_id)})
+
+    async def test_pending_reservations_scoped_and_hidden_once_rental_exists(self):
+        now = datetime.now(timezone.utc)
+        pickup_at = now + timedelta(days=3)
+        async with TestSessionLocal() as db:
+            rental_a = await db.get(Rental, self.rental_a_id)
+            rental_b = await db.get(Rental, self.rental_b_id)
+            unit = await db.get(InventoryUnit, rental_a.inventory_unit_id)
+            plan = PricePlan(
+                id=uuid4(),
+                product_id=unit.product_id,
+                name="Сутки",
+                duration_type="day",
+                duration_value=1,
+                base_amount=750,
+                currency="RUB",
+                is_active=True,
+            )
+
+            def booking(rental, status, expires_at, created_at):
+                return Reservation(
+                    id=uuid4(),
+                    user_id=rental.user_id,
+                    inventory_unit_id=rental.inventory_unit_id,
+                    locker_id=rental.pickup_locker_id,
+                    product_id=unit.product_id,
+                    price_plan_id=plan.id,
+                    status=status,
+                    duration_type="day",
+                    duration_value=3,
+                    quoted_amount=2250,
+                    pickup_at=pickup_at,
+                    expires_at=expires_at,
+                    created_at=created_at,
+                )
+
+            paid = booking(rental_a, ReservationStatus.PAYMENT_AUTHORIZED, now, now - timedelta(hours=2))
+            unpaid = booking(rental_a, ReservationStatus.AWAITING_PAYMENT, now + timedelta(hours=1), now)
+            stale = booking(rental_a, ReservationStatus.AWAITING_PAYMENT, now - timedelta(minutes=1), now)
+            foreign = booking(rental_b, ReservationStatus.PAYMENT_AUTHORIZED, now, now)
+            db.add_all([plan, paid, unpaid, stale, foreign])
+            await db.commit()
+
+            async def list_bookings(page=1, locker_id=None):
+                return await admin_rentals_router.list_pending_reservations(
+                    _make_request(), db, city_id=None, locker_id=locker_id, page=page, limit=1,
+                )
+
+            first = await list_bookings()
+            self.assertEqual(first["meta"], {"page": 1, "hasMore": True})
+            self.assertEqual(first["data"]["reservations"][0]["id"], str(unpaid.id))
+
+            second = await list_bookings(page=2)
+            self.assertEqual(second["meta"], {"page": 2, "hasMore": False})
+            (row,) = second["data"]["reservations"]
+            self.assertEqual(row["id"], str(paid.id))
+            self.assertEqual(row["status"], "payment_authorized")
+            self.assertEqual(row["user"]["id"], str(self.user_cross_id))
+            self.assertEqual(row["startsAt"], pickup_at.isoformat())
+            self.assertEqual(row["plannedEndAt"], (pickup_at + timedelta(days=3)).isoformat())
+            self.assertEqual((await list_bookings(locker_id=self.locker_b_id))["data"]["reservations"], [])
+
+            rental_a.reservation_id = paid.id
+            await db.commit()
+            remaining = await list_bookings()
+            self.assertFalse(remaining["meta"]["hasMore"])
+            self.assertEqual(remaining["data"]["reservations"][0]["id"], str(unpaid.id))
 
     async def test_foreign_rental_actions_are_forbidden(self):
         async with TestSessionLocal() as db:

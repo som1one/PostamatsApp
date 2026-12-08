@@ -73,6 +73,13 @@ const rentalsFilterStatus = document.getElementById("rentals-filter-status");
 const rentalsFilterCity = document.getElementById("rentals-filter-city");
 const rentalsFilterLocker = document.getElementById("rentals-filter-locker");
 const rentalsFilterOverdue = document.getElementById("rentals-filter-overdue");
+const pendingReservationsPanel = document.getElementById("pending-reservations");
+const pendingReservationsBody = document.getElementById("pending-reservations-body");
+const pendingReservationsEmpty = document.getElementById("pending-reservations-empty");
+const pendingReservationsPagination = document.getElementById("pending-reservations-pagination");
+const pendingReservationsPageLabel = document.getElementById("pending-reservations-page");
+const pendingReservationsPrev = document.getElementById("pending-reservations-prev");
+const pendingReservationsNext = document.getElementById("pending-reservations-next");
 const rentalDetailModal = document.getElementById("rental-detail-modal");
 const rentalDetailBody = document.getElementById("rental-detail-body");
 const rentalDetailModalTitle = document.getElementById("rental-detail-modal-title");
@@ -332,7 +339,7 @@ function formatDate(value) {
   }).format(date);
 }
 
-function formatDateTime(value) {
+function formatDateTime(value, timeZone) {
   if (!value) {
     return "—";
   }
@@ -346,6 +353,7 @@ function formatDateTime(value) {
     year: "numeric",
     hour: "2-digit",
     minute: "2-digit",
+    timeZone,
   }).format(date);
 }
 
@@ -3010,16 +3018,21 @@ function populateRentalsCityLockerSelects() {
   }
 }
 
-function buildAdminRentalsPath() {
+function rentalsLocationParams() {
   const params = new URLSearchParams();
-  if (state.rentalsFilterStatus) {
-    params.set("status", state.rentalsFilterStatus);
-  }
   if (state.rentalsFilterCityId) {
     params.set("city_id", state.rentalsFilterCityId);
   }
   if (state.rentalsFilterLockerId) {
     params.set("locker_id", state.rentalsFilterLockerId);
+  }
+  return params;
+}
+
+function buildAdminRentalsPath() {
+  const params = rentalsLocationParams();
+  if (state.rentalsFilterStatus) {
+    params.set("status", state.rentalsFilterStatus);
   }
   if (state.rentalsFilterOverdue) {
     params.set("overdue_only", "true");
@@ -3030,10 +3043,15 @@ function buildAdminRentalsPath() {
   return `/api/admin/rentals?${q}`;
 }
 
+let pendingReservationsRequest = 0;
+let pendingReservationsPage = 1;
+
 async function loadRentalsOnly() {
   if (!rentalsTableBody) {
     return;
   }
+  const requestId = ++pendingReservationsRequest;
+  pendingReservationsPanel?.classList.add("hidden");
   try {
     const payload = await authorizedRequest(buildAdminRentalsPath());
     state.rentals = payload.data.rentals || [];
@@ -3042,6 +3060,57 @@ async function loadRentalsOnly() {
   } catch (error) {
     console.error(error);
     showToast("error", error.message || "Не удалось загрузить аренды");
+  }
+  if (requestId === pendingReservationsRequest) {
+    await loadPendingReservations(1);
+  }
+}
+
+async function loadPendingReservations(page) {
+  if (!pendingReservationsPanel) {
+    return;
+  }
+  const requestId = ++pendingReservationsRequest;
+  if (state.rentalsFilterStatus || state.rentalsFilterOverdue) {
+    return;
+  }
+
+  const params = rentalsLocationParams();
+  params.set("page", String(page));
+  try {
+    const { data, meta } = await authorizedRequest(`/api/admin/rentals/pending-reservations?${params}`);
+    if (requestId !== pendingReservationsRequest) {
+      return;
+    }
+    const list = data.reservations;
+    pendingReservationsPage = meta.page;
+    pendingReservationsBody.innerHTML = list.map((row) => `
+      <tr>
+        <td>
+          <button type="button" class="link-button" data-open-user="${escapeHtml(row.user.id)}">${escapeHtml(row.user.name)}</button>
+          <div class="section-meta">${escapeHtml(row.user.phone || "")}</div>
+        </td>
+        <td>${escapeHtml(row.product.name)}</td>
+        <td>
+          ${escapeHtml(row.pickupLocker.name)}
+          <div class="section-meta">${escapeHtml(row.pickupLocker.cityName)}</div>
+        </td>
+        <td>${renderStatusPill(row.status)}</td>
+        <td>${formatDateTime(row.startsAt, "Europe/Moscow")}</td>
+        <td>${formatDateTime(row.plannedEndAt, "Europe/Moscow")}</td>
+      </tr>
+    `).join("");
+    pendingReservationsEmpty.classList.toggle("hidden", list.length > 0);
+    pendingReservationsPagination.classList.toggle("hidden", page === 1 && !meta.hasMore);
+    pendingReservationsPageLabel.textContent = `Страница ${formatNumber(page)}`;
+    pendingReservationsPrev.disabled = page === 1;
+    pendingReservationsNext.disabled = !meta.hasMore;
+    pendingReservationsPanel.classList.toggle("hidden", page === 1 && list.length === 0);
+  } catch (error) {
+    if (requestId === pendingReservationsRequest) {
+      console.error(error);
+      showToast("error", error.message || "Не удалось загрузить брони");
+    }
   }
 }
 
@@ -5098,6 +5167,11 @@ if (auditNextPage) {
 
 if (rentalsTableBody) {
   rentalsTableBody.addEventListener("click", handleRentalsTableClick);
+}
+if (pendingReservationsPanel) {
+  pendingReservationsBody.addEventListener("click", handleRentalsTableClick);
+  pendingReservationsPrev.addEventListener("click", () => loadPendingReservations(pendingReservationsPage - 1));
+  pendingReservationsNext.addEventListener("click", () => loadPendingReservations(pendingReservationsPage + 1));
 }
 if (rentalDetailModal) {
   rentalDetailModal.addEventListener("click", handleRentalDetailClick);
