@@ -168,8 +168,9 @@ async def _mark_pickup_completed(
 
     prev_rental_status = rental.status
     prev_unit_status = unit.status if unit is not None else None
-    prev_cell_id = unit.locker_cell_id if unit is not None else None
 
+    if cell is not None:
+        rental.pickup_cell_id = cell.id
     rental.status = RentalStatus.ACTIVE
     rental.starts_at = rental.starts_at or now
 
@@ -188,7 +189,7 @@ async def _mark_pickup_completed(
             unit=unit,
             from_locker_id=rental.pickup_locker_id,
             to_locker_id=None,
-            from_cell_id=prev_cell_id,
+            from_cell_id=rental.pickup_cell_id,
             to_cell_id=None,
             from_status=prev_unit_status,
             to_status=InventoryStatus.RENTED,
@@ -215,11 +216,13 @@ async def _resolve_return_request(
     locker: LockerLocation | None,
     cell: LockerCell | None,
 ) -> ReturnRequest | None:
-    request = None
     if rental is not None:
         request = await get_active_return_request_for_rental(db, rental.id)
-        if request is not None:
-            return request
+        if request is None or (locker is not None and locker.id != request.locker_id):
+            return None
+        if cell is not None and cell.id != request.cell_id:
+            return None
+        return request
     if locker is not None and cell is not None:
         return await get_active_return_request_by_cell(db, locker_id=locker.id, cell_id=cell.id)
     return None
@@ -257,23 +260,32 @@ async def process_esi_webhook_payload(
     rental: Rental | None = None
     unit: InventoryUnit | None = None
     notify_confirmation = False
-    locker = await _find_locker(db, log.locker_external_id)
-    cell = await _find_cell(db, locker=locker, cell_external_id=log.cell_external_id)
-
     rental_id = _parse_optional_uuid(payload.get("rentalId"))
     if rental_id is not None:
         rental = await db.get(Rental, rental_id)
 
+    locker = await _find_locker(db, log.locker_external_id)
+    if rental is not None and not log.locker_external_id:
+        locker = await db.get(LockerLocation, rental.pickup_locker_id)
+    cell = await _find_cell(db, locker=locker, cell_external_id=log.cell_external_id)
+
     if rental is not None:
         unit = await db.get(InventoryUnit, rental.inventory_unit_id)
-        if cell is None and unit is not None and unit.locker_cell_id is not None:
-            candidate = await db.get(LockerCell, unit.locker_cell_id)
-            if candidate is not None and (
-                log.cell_external_id in (None, "", candidate.external_cell_id, str(candidate.id))
-            ):
-                cell = candidate
-        if locker is None and cell is not None:
-            locker = await db.get(LockerLocation, cell.locker_id)
+        awaiting_pickup = rental.status in (RentalStatus.PICKUP_READY, RentalStatus.PICKUP_OPENED)
+        expected_pickup = (unit.locker_cell_id if unit else None) or rental.pickup_cell_id
+        if awaiting_pickup and not log.cell_external_id and expected_pickup:
+            cell = await db.get(LockerCell, expected_pickup)
+        if (
+            locker is None or locker.id != rental.pickup_locker_id
+            or (log.cell_external_id and cell is None)
+            or (cell is not None and cell.locker_id != locker.id)
+            or (awaiting_pickup and expected_pickup and (cell is None or cell.id != expected_pickup))
+        ):
+            log.matched_rental_id = rental.id
+            log.processing_result = "unexpected_cell_event"
+            log.processed_at = now
+            await db.commit()
+            return
 
     if cell is not None and event_type in OPEN_EVENTS:
         cell.status = LockerCellStatus.OPENED
@@ -332,7 +344,9 @@ async def process_esi_webhook_payload(
             now=now,
         )
     else:
-        return_request = await _resolve_return_request(db, rental=rental, locker=locker, cell=cell)
+        return_request = None
+        if not (log.cell_external_id and cell is None) and not (log.locker_external_id and locker is None):
+            return_request = await _resolve_return_request(db, rental=rental, locker=locker, cell=cell)
         if return_request is not None and event_type in OCCUPIED_EVENTS | CLOSE_EVENTS:
             if return_request.status in (
                 ReturnRequestStatus.CREATED,
@@ -346,7 +360,7 @@ async def process_esi_webhook_payload(
                     source=RentalEventSource.LOCKER_WEBHOOK,
                 )
                 log.matched_return_request_id = return_request.id
-                result = "return_completed"
+                result = "return_completed" if rental is not None else "return_not_confirmed"
                 notify_confirmation = rental is not None and unit is not None
         elif cell is not None:
             result = "unexpected_cell_event"

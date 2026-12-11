@@ -3324,13 +3324,11 @@ function renderRentalDetailModal() {
   const canDeferPickup = canTakeBack && d.reservation && Date.parse(r.startsAt) > Date.now() + 3600000;
   const canDeleteRecord = rentalIsDeletable(r.status);
   const manualReturn = d.manualReturn || d.manualReturnPlacement;
-  const returnCells = d.manualReturn
-    ? [{ id: d.manualReturn.cellId, label: d.manualReturn.cellLabel }]
-    : d.manualReturnPlacement?.cells || [];
-  const returnCellOptions = returnCells.map((cell) => {
-    const label = [cell.label, cell.size, cell.occupied ? "занята" : null].filter(Boolean).join(" · ");
-    return `<option value="${escapeHtml(cell.id)}">${escapeHtml(label)}</option>`;
-  }).join("");
+  const pickupCell = r.pickupCell;
+  const canAcceptReturn = pickupCell?.label && (
+    d.manualReturn?.cellId === pickupCell.id ||
+    d.manualReturnPlacement?.cells?.some((cell) => cell.id === pickupCell.id)
+  );
 
   const eventsRows = (r.events || [])
     .map(
@@ -3367,17 +3365,11 @@ function renderRentalDetailModal() {
         <details class="rental-manual-return">
           <summary class="ghost-button">Принять ручной возврат</summary>
           <p>Постамат «${escapeHtml(manualReturn.lockerName)}»</p>
-          ${returnCells.length ? `
-            <label class="field">
-              <span id="rental-detail-return-cell-label">Ячейка</span>
-              <select data-rental-detail-return-cell aria-labelledby="rental-detail-return-cell-label" required>
-                ${d.manualReturn ? "" : '<option value="">Выберите ячейку</option>'}
-                ${returnCellOptions}
-              </select>
-            </label>
+          ${pickupCell?.label ? `<p>Ячейка выдачи <strong>${escapeHtml(pickupCell.label)}</strong></p>` : ""}
+          ${canAcceptReturn ? `
             <p class="muted-inline">Перед подтверждением убедитесь, что товар исправен и лежит в закрытой ячейке.</p>
-            <button type="button" class="primary-button" data-rental-detail-confirm-returned>Подтвердить возврат</button>
-          ` : '<p class="muted-inline">В постамате нет ячеек для ручного возврата.</p>'}
+            <button type="button" class="primary-button" data-rental-detail-confirm-returned="${escapeHtml(pickupCell.id)}">Подтвердить возврат</button>
+          ` : `<p class="muted-inline">${pickupCell?.label ? "Ячейка выдачи сейчас недоступна для возврата." : "Номер ячейки выдачи не определён."}</p>`}
         </details>
       ` : ""}
     </div>
@@ -3394,7 +3386,6 @@ function renderRentalDetailModal() {
     : "";
 
   const res = d.reservation;
-  const cell = d.cell;
   const tl = d.timeline || {};
   const payments = d.payments || [];
 
@@ -3485,8 +3476,8 @@ function renderRentalDetailModal() {
           <li><span>Выдача</span><strong>${escapeHtml(r.pickupLocker?.name || "—")}</strong></li>
           <li><span>Адрес</span><strong>${escapeHtml(r.pickupLocker?.address || "—")}</strong></li>
           <li><span>Город</span><strong>${escapeHtml(d.pickupCityName || "—")}</strong></li>
-          <li><span>Ячейка</span><strong>${escapeHtml(cell?.label || cell?.externalCellId || "—")}</strong></li>
-          <li><span>Статус ячейки</span><strong>${cell ? renderStatusPill(cell.status) : "—"}</strong></li>
+          <li><span>Ячейка выдачи</span><strong>${escapeHtml(pickupCell?.label || "Не определена")}</strong></li>
+          <li><span>Статус ячейки</span><strong>${pickupCell ? renderStatusPill(pickupCell.status) : "—"}</strong></li>
           ${d.returnLocker ? `<li><span>Возврат в</span><strong>${escapeHtml(d.returnLocker.name || "—")}</strong></li>` : ""}
         </ul>
       </div>
@@ -3720,10 +3711,6 @@ async function handleRentalDetailClick(event) {
       showToast("success", "Аренда восстановлена.");
       await reloadRentalsContext();
     } else if (btn.hasAttribute("data-rental-detail-confirm-returned")) {
-      const cellSelect = btn.closest(".rental-manual-return")?.querySelector("[data-rental-detail-return-cell]");
-      if (!cellSelect?.reportValidity()) {
-        return;
-      }
       const attempt = state.rentalDetail?.manualReturn;
       if (attempt?.requestId) {
         await authorizedRequest(
@@ -3734,7 +3721,7 @@ async function handleRentalDetailClick(event) {
         await authorizedRequest(`/api/admin/rentals/${safeId}/manual-return`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ cellId: cellSelect.value }),
+          body: JSON.stringify({ cellId: btn.dataset.rentalDetailConfirmReturned }),
         });
       }
       showToast("success", "Возврат подтверждён, товар снова доступен для аренды.");

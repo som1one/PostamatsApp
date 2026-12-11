@@ -207,6 +207,7 @@ class ReturnPinTestBase(unittest.IsolatedAsyncioTestCase):
                         user_id=self.user_id,
                         inventory_unit_id=self.unit_id,
                         pickup_locker_id=self.locker_id,
+                        pickup_cell_id=self.cell_id,
                         status=RentalStatus.ACTIVE,
                         pickup_pin="1234",
                         starts_at=now - timedelta(days=1),

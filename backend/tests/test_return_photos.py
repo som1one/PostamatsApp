@@ -284,6 +284,7 @@ class ReturnPhotosTestBase(unittest.IsolatedAsyncioTestCase):
                         user_id=self.user_id,
                         inventory_unit_id=self.unit_id,
                         pickup_locker_id=self.locker_id,
+                        pickup_cell_id=self.cell_id,
                         return_locker_id=self.locker_id,
                         status=RentalStatus.RETURN_IN_PROGRESS,
                         pickup_pin="1234",

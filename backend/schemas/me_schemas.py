@@ -12,7 +12,7 @@ _RETURN_PHOTO_NOTE_MAX = 500
 
 
 class RentalReturnRequestPayload(BaseModel):
-    """Тело для запроса возврата. lockerId — если возврат в другой постамат; иначе используется точка выдачи."""
+    """Возврат в постамат выдачи. Переданный lockerId должен совпадать с ним."""
 
     lockerId: UUID | None = Field(default=None, description="Постамат для возврата")
     retryExpired: bool = Field(default=False, description="Срок кода вышел, товар ещё у клиента")

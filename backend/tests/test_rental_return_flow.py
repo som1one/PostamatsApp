@@ -11,6 +11,7 @@ os.environ.setdefault("UPLOAD_DEV_STUB", "true")
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from backend.core.database import Base
+from backend.core.rental_pickup_cells import ensure_rental_pickup_cells
 from backend.core.settings import settings
 from backend.models.admin_account import AdminAccount
 from backend.models.admin_account_city import admin_account_cities
@@ -19,6 +20,7 @@ from backend.models.enums import (
     InventoryStatus,
     LockerCellStatus,
     LockerStatus,
+    RentalEventSource,
     RentalStatus,
     ReturnRequestStatus,
     VerificationStatus,
@@ -36,7 +38,8 @@ from backend.models.rental_event import RentalEvent
 from backend.models.reservation import Reservation
 from backend.models.return_request import ReturnRequest
 from backend.models.user import User
-from backend.utils.rental_return_flow import start_rental_return
+from backend.utils.rental_return_flow import ReturnRequestError, start_rental_return
+from backend.utils.return_requests import RETURN_NEEDS_REVIEW, complete_return_request
 
 TEST_DB_URL = "sqlite+aiosqlite:///:memory:"
 
@@ -151,6 +154,8 @@ class RentalReturnFlowTests(unittest.IsolatedAsyncioTestCase):
             db.add_all([city, category, product, user, locker, cell, unit, rental, movement])
             await db.commit()
 
+            await db.run_sync(lambda session: ensure_rental_pickup_cells(session.connection()))
+            await db.refresh(rental)
             result = await start_rental_return(
                 db, rental=rental, return_locker_id=locker.id
             )
@@ -255,6 +260,7 @@ class SameCellReturnTests(unittest.IsolatedAsyncioTestCase):
             user_id=user.id,
             inventory_unit_id=unit.id,
             pickup_locker_id=locker.id,
+            pickup_cell_id=home_cell.id,
             status=RentalStatus.ACTIVE,
             starts_at=datetime.now(timezone.utc) - timedelta(days=1),
             planned_end_at=datetime.now(timezone.utc) + timedelta(hours=10),
@@ -310,8 +316,70 @@ class SameCellReturnTests(unittest.IsolatedAsyncioTestCase):
             # Свободная A1 не тронута.
             self.assertEqual(seeded["vacant_cell"].status, LockerCellStatus.VACANT)
 
-    async def test_home_cell_taken_by_other_unit_falls_back_to_vacant(self) -> None:
-        """В родной B2 уже лежит другой товар → возврат в первую свободную A1."""
+    async def test_backfill_links_each_pickup_to_its_own_rental(self) -> None:
+        async with self.SessionLocal() as db:
+            data = await self._seed(db)
+            current, unit = data["rental"], data["unit"]
+            home, earlier = data["home_cell"], data["vacant_cell"]
+            now = datetime.now(timezone.utc)
+            current.pickup_cell_id = None
+            old = Rental(
+                id=uuid4(), user_id=current.user_id, inventory_unit_id=unit.id,
+                pickup_locker_id=current.pickup_locker_id, status=RentalStatus.COMPLETED,
+                starts_at=now - timedelta(days=4), planned_end_at=now - timedelta(days=3),
+                completed_at=now - timedelta(days=3),
+            )
+            unknown = Rental(
+                id=uuid4(), user_id=current.user_id, inventory_unit_id=unit.id,
+                pickup_locker_id=current.pickup_locker_id, status=RentalStatus.CANCELLED,
+                starts_at=now - timedelta(days=7), planned_end_at=now - timedelta(days=6),
+            )
+            unit.locker_cell_id = earlier.id
+            db.add_all([old, unknown])
+            for rental, cell in ((old, earlier), (current, home)):
+                db.add_all([
+                    RentalEvent(
+                        rental_id=rental.id, event_type="pickup_completed",
+                        created_at=rental.starts_at, source=RentalEventSource.USER,
+                    ),
+                    InventoryMovement(
+                        inventory_unit_id=unit.id, from_locker_id=cell.locker_id,
+                        from_cell_id=cell.id, created_at=rental.starts_at, reason="pickup_confirmed_by_user",
+                    ),
+                ])
+            await db.commit()
+            for _ in range(2):
+                await db.run_sync(lambda session: ensure_rental_pickup_cells(session.connection()))
+            for rental, expected in ((old, earlier.id), (current, home.id), (unknown, None)):
+                await db.refresh(rental)
+                self.assertEqual(rental.pickup_cell_id, expected)
+
+    async def test_preexisting_request_in_another_cell_requires_review(self) -> None:
+        async with self.SessionLocal() as db:
+            data = await self._seed(db)
+            rental, unit = data["rental"], data["unit"]
+            rental.status = RentalStatus.RETURN_IN_PROGRESS
+            unit.status = InventoryStatus.RETURN_PENDING
+            now = datetime.now(timezone.utc)
+            attempt = ReturnRequest(
+                rental_id=rental.id, locker_id=data["locker"].id, cell_id=data["vacant_cell"].id,
+                status=ReturnRequestStatus.CREATED, pin="1234", requested_at=now,
+                deadline_at=now + timedelta(minutes=10),
+            )
+            db.add(attempt)
+            await db.commit()
+            for retry in (False, True):
+                with self.assertRaisesRegex(ReturnRequestError, "RETURN_REVIEW_REQUIRED"):
+                    await start_rental_return(db, rental=rental, return_locker_id=attempt.locker_id, retry_expired=retry)
+            completed, _ = await complete_return_request(
+                db, request=attempt, provider_event_id="old-attempt", source=RentalEventSource.LOCKER_WEBHOOK,
+            )
+            self.assertIsNone(completed)
+            self.assertEqual((rental.status, attempt.failure_reason), (RentalStatus.INCIDENT, RETURN_NEEDS_REVIEW))
+            self.assertIsNone(unit.locker_cell_id)
+
+    async def test_home_cell_taken_by_other_unit_blocks_return(self) -> None:
+        """Если в B2 лежит другой товар, соседняя свободная A1 остаётся свободной."""
         async with self.SessionLocal() as db:
             seeded = await self._seed(db)
             other_unit = InventoryUnit(
@@ -325,13 +393,11 @@ class SameCellReturnTests(unittest.IsolatedAsyncioTestCase):
             db.add(other_unit)
             await db.commit()
 
-            result = await start_rental_return(
-                db, rental=seeded["rental"], return_locker_id=seeded["locker"].id
-            )
+            with self.assertRaisesRegex(ReturnRequestError, "RETURN_CELL_NOT_AVAILABLE"):
+                await start_rental_return(db, rental=seeded["rental"], return_locker_id=seeded["locker"].id)
+            self.assertEqual(seeded["vacant_cell"].status, LockerCellStatus.VACANT)
 
-            self.assertEqual(result["cellId"], str(seeded["vacant_cell"].id))
-
-    async def test_home_cell_held_by_foreign_return_falls_back(self) -> None:
+    async def test_home_cell_held_by_foreign_return_blocks_return(self) -> None:
         """Родную B2 держит чужой активный возврат → не перезаписываем его PIN."""
         async with self.SessionLocal() as db:
             seeded = await self._seed(db)
@@ -366,58 +432,34 @@ class SameCellReturnTests(unittest.IsolatedAsyncioTestCase):
             db.add_all([other_unit, other_rental, foreign_request])
             await db.commit()
 
-            result = await start_rental_return(
-                db, rental=seeded["rental"], return_locker_id=seeded["locker"].id
-            )
-
-            self.assertEqual(result["cellId"], str(seeded["vacant_cell"].id))
+            with self.assertRaisesRegex(ReturnRequestError, "RETURN_CELL_NOT_AVAILABLE"):
+                await start_rental_return(db, rental=seeded["rental"], return_locker_id=seeded["locker"].id)
+            self.assertEqual(seeded["vacant_cell"].status, LockerCellStatus.VACANT)
             # Чужая заявка не тронута.
             self.assertEqual(foreign_request.cell_id, seeded["home_cell"].id)
             self.assertEqual(foreign_request.pin, "1234")
 
-    async def test_foreign_return_cell_never_selected_even_when_first_by_label(self) -> None:
-        """Ячейка чужого возврата первая по алфавиту → общий подбор тоже обязан
-        её пропустить, а не только «родной» путь."""
+    async def test_same_city_and_label_in_another_locker_are_not_the_return_destination(self):
         async with self.SessionLocal() as db:
             seeded = await self._seed(db)
-            # Родная ячейка сортируется ПЕРВОЙ: без фильтра в общем подборе
-            # fallback выбрал бы её и перезаписал чужой PIN.
-            seeded["home_cell"].label = "A0"
-            seeded["home_cell"].external_cell_id = "A0"
-            other_unit = InventoryUnit(
-                id=uuid4(),
-                product_id=seeded["product"].id,
-                locker_cell_id=None,
-                status=InventoryStatus.RETURN_PENDING,
-                serial_number="SN-OTHER-3",
+            other = LockerLocation(
+                id=uuid4(), city_id=seeded["locker"].city_id, name="Other locker",
+                address="Other street", status=LockerStatus.ONLINE,
             )
-            other_rental = Rental(
-                id=uuid4(),
-                user_id=seeded["user"].id,
-                inventory_unit_id=other_unit.id,
-                pickup_locker_id=seeded["locker"].id,
-                status=RentalStatus.RETURN_IN_PROGRESS,
-                starts_at=datetime.now(timezone.utc) - timedelta(days=2),
-                planned_end_at=datetime.now(timezone.utc) - timedelta(hours=1),
-            )
-            foreign_request = ReturnRequest(
-                rental_id=other_rental.id,
-                locker_id=seeded["locker"].id,
-                cell_id=seeded["home_cell"].id,
-                pin="4321",
-                status=ReturnRequestStatus.CREATED,
-                requested_at=datetime.now(timezone.utc),
-                deadline_at=datetime.now(timezone.utc) + timedelta(hours=1),
-            )
-            db.add_all([other_unit, other_rental, foreign_request])
+            cell = LockerCell(id=uuid4(), locker_id=other.id, label="B2", status=LockerCellStatus.VACANT)
+            db.add_all([other, cell])
             await db.commit()
+            with self.assertRaisesRegex(ReturnRequestError, "RETURN_LOCKER_MISMATCH"):
+                await start_rental_return(db, rental=seeded["rental"], return_locker_id=other.id)
+            self.assertEqual(cell.status, LockerCellStatus.VACANT)
 
-            result = await start_rental_return(
-                db, rental=seeded["rental"], return_locker_id=seeded["locker"].id
-            )
-
-            self.assertEqual(result["cellId"], str(seeded["vacant_cell"].id))
-            self.assertEqual(foreign_request.pin, "4321")
+    async def test_unknown_pickup_cell_does_not_assign_a_vacant_cell(self):
+        async with self.SessionLocal() as db:
+            seeded = await self._seed(db)
+            seeded["rental"].pickup_cell_id = None
+            await db.commit()
+            with self.assertRaisesRegex(ReturnRequestError, "RETURN_PICKUP_CELL_UNKNOWN"):
+                await start_rental_return(db, rental=seeded["rental"], return_locker_id=seeded["locker"].id)
 
     async def test_home_cell_reserved_stale_after_pickup_is_chosen(self) -> None:
         """Прод-кейс: возврат через минуту после забора — reconcile успел
@@ -448,7 +490,7 @@ class SameCellReturnTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual(result["cellId"], str(seeded["home_cell"].id))
 
-    async def test_home_cell_reserved_after_failed_foreign_return_falls_back(self) -> None:
+    async def test_home_cell_reserved_after_failed_foreign_return_blocks_return(self) -> None:
         """RESERVED + проваленный чужой возврат после нашей выдачи: товар могли
         физически положить (потерянный вебхук) — ячейку не трогаем."""
         async with self.SessionLocal() as db:
@@ -482,13 +524,11 @@ class SameCellReturnTests(unittest.IsolatedAsyncioTestCase):
             db.add_all([other_unit, other_rental, failed_request])
             await db.commit()
 
-            result = await start_rental_return(
-                db, rental=seeded["rental"], return_locker_id=seeded["locker"].id
-            )
+            with self.assertRaisesRegex(ReturnRequestError, "RETURN_CELL_NOT_AVAILABLE"):
+                await start_rental_return(db, rental=seeded["rental"], return_locker_id=seeded["locker"].id)
+            self.assertEqual(seeded["vacant_cell"].status, LockerCellStatus.VACANT)
 
-            self.assertEqual(result["cellId"], str(seeded["vacant_cell"].id))
-
-    async def test_home_cell_occupied_after_failed_foreign_return_falls_back(self) -> None:
+    async def test_home_cell_occupied_after_failed_foreign_return_blocks_return(self) -> None:
         """После нашей выдачи в родную ячейку оформляли (проваленный) возврат —
         товар мог быть физически внутри, ячейку не трогаем."""
         async with self.SessionLocal() as db:
@@ -525,11 +565,9 @@ class SameCellReturnTests(unittest.IsolatedAsyncioTestCase):
             db.add_all([other_unit, other_rental, failed_request])
             await db.commit()
 
-            result = await start_rental_return(
-                db, rental=seeded["rental"], return_locker_id=seeded["locker"].id
-            )
-
-            self.assertEqual(result["cellId"], str(seeded["vacant_cell"].id))
+            with self.assertRaisesRegex(ReturnRequestError, "RETURN_CELL_NOT_AVAILABLE"):
+                await start_rental_return(db, rental=seeded["rental"], return_locker_id=seeded["locker"].id)
+            self.assertEqual(seeded["vacant_cell"].status, LockerCellStatus.VACANT)
 
 
 if __name__ == "__main__":

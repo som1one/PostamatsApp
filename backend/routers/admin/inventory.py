@@ -24,7 +24,6 @@ from backend.models.product import Product
 from backend.models.product_category import ProductCategory
 from backend.models.rental import Rental
 from backend.models.rental_event import RentalEvent
-from backend.models.return_request import ReturnRequest
 from backend.models.user import User
 from backend.routers.admin.auth import get_current_admin
 from backend.schemas.admin_panel_schemas import (
@@ -49,7 +48,7 @@ from backend.utils.return_photos import (
     load_return_report_views,
     serialize_admin_return_report,
 )
-from backend.utils.return_requests import claimed_return_cells
+from backend.utils.return_requests import cell_is_claimed_for_return
 
 router = APIRouter(prefix="/api/admin/inventory", tags=["admin-inventory"])
 
@@ -472,9 +471,7 @@ async def place_product_in_cell(
     ).scalar_one_or_none()
     if existing_in_cell is not None or cell.status == LockerCellStatus.OCCUPIED:
         raise HTTPException(status_code=409, detail="Ячейка уже занята")
-    if cell.status == LockerCellStatus.RESERVED or await db.scalar(
-        claimed_return_cells().where(ReturnRequest.cell_id == cell.id).limit(1)
-    ):
+    if cell.status == LockerCellStatus.RESERVED or await cell_is_claimed_for_return(db, cell.id):
         raise HTTPException(
             status_code=409, detail="Ячейка зарезервирована под аренду"
         )
@@ -760,6 +757,20 @@ async def confirm_inventory_ready(
     if product is None:
         raise HTTPException(status_code=404, detail="Товар не найден")
 
+    active_rentals = (await db.scalars(
+        select(Rental)
+        .where(
+            Rental.inventory_unit_id == unit.id,
+            Rental.status.notin_([RentalStatus.COMPLETED, RentalStatus.CANCELLED, RentalStatus.SCHEDULED]),
+        )
+        .with_for_update()
+    )).all()
+    if any(
+        rental.pickup_cell_id != cell.id or rental.pickup_locker_id != locker.id
+        for rental in active_rentals
+    ):
+        raise HTTPException(status_code=409, detail="Проверьте ячейку выдачи незавершённой аренды.")
+
     now = datetime.now(timezone.utc)
     prev_status = unit.status
     unit.status = InventoryStatus.AVAILABLE
@@ -778,16 +789,6 @@ async def confirm_inventory_ready(
         comment=payload.comment,
         performed_by_admin_id=admin.id,
     )
-
-    # Auto-complete any active/unfinished rentals for this unit
-    active_rentals = (
-        await db.execute(
-            select(Rental).where(
-                Rental.inventory_unit_id == unit.id,
-                Rental.status.notin_([RentalStatus.COMPLETED, RentalStatus.CANCELLED, RentalStatus.SCHEDULED])
-            )
-        )
-    ).scalars().all()
 
     for rental in active_rentals:
         prev_rental_status = rental.status

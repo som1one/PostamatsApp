@@ -66,6 +66,28 @@ async def get_latest_return_request(db: AsyncSession, rental_id: UUID) -> Return
     )
 
 
+async def cell_is_claimed_for_return(
+    db: AsyncSession, cell_id: UUID, *, excluding_rental_id: UUID | None = None,
+) -> bool:
+    attempts = claimed_return_cells(excluding_rental_id=excluding_rental_id).where(
+        ReturnRequest.cell_id == cell_id
+    )
+    rentals = select(Rental.pickup_cell_id).where(
+        Rental.pickup_cell_id == cell_id,
+        Rental.status.in_((
+            RentalStatus.PICKUP_READY, RentalStatus.PICKUP_OPENED, RentalStatus.ACTIVE,
+            RentalStatus.OVERDUE, RentalStatus.RETURN_IN_PROGRESS, RentalStatus.INCIDENT,
+        )),
+    )
+    if excluding_rental_id is not None:
+        rentals = rentals.where(Rental.id != excluding_rental_id)
+    return await db.scalar(attempts.union_all(rentals).limit(1)) is not None
+
+
+def return_matches_pickup(rental: Rental, attempt: ReturnRequest) -> bool:
+    return attempt.cell_id == rental.pickup_cell_id and attempt.locker_id == rental.pickup_locker_id
+
+
 def return_cell_was_opened(request: ReturnRequest, cell: LockerCell | None) -> bool:
     return (
         request.opened_at is not None
@@ -129,9 +151,7 @@ async def serialize_return_request_payload(
 ) -> dict:
     locker = await db.get(LockerLocation, request.locker_id)
     cell = await db.get(LockerCell, request.cell_id)
-    label = ""
-    if cell is not None:
-        label = (cell.label or "").strip() or str(cell.external_cell_id or cell.id)[:8]
+    label = cell.display_label if cell is not None else None
     return {
         "id": str(request.id),
         "rentalId": str(request.rental_id),
@@ -141,7 +161,7 @@ async def serialize_return_request_payload(
         "cellId": str(request.cell_id),
         "cellLabel": label,
         "pin": request.pin,
-        "instructions": f"Введите PIN-код {request.pin} на клавиатуре постамата, положите товар в ячейку {label} и закройте дверцу.",
+        "instructions": f"Введите PIN-код {request.pin} на клавиатуре постамата, положите товар в ячейку {label} и закройте дверцу." if label else None,
         "expiresAt": request.deadline_at.isoformat(),
     }
 
@@ -160,7 +180,10 @@ async def fail_return_request(
     if request.status not in ACTIVE_RETURN_REQUEST_STATUSES:
         return
 
-    if reason == RETURN_TIMEOUT and return_cell_was_opened(request, cell):
+    if reason == RETURN_TIMEOUT and (
+        return_cell_was_opened(request, cell)
+        or (rental is not None and not return_matches_pickup(rental, request))
+    ):
         reason = RETURN_NEEDS_REVIEW
     prev_rental_status = rental.status if rental else None
     request.status = ReturnRequestStatus.FAILED
@@ -214,6 +237,9 @@ async def complete_return_request(
         rental.status != RentalStatus.RETURN_IN_PROGRESS
         or request.status not in ACTIVE_RETURN_REQUEST_STATUSES
     ):
+        return None, None
+    if not return_matches_pickup(rental, request):
+        await fail_return_request(db, request=request, reason=RETURN_NEEDS_REVIEW, source=source)
         return None, None
 
     request.status = ReturnRequestStatus.COMPLETED

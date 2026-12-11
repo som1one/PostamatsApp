@@ -31,3 +31,7 @@ class LockerCell(Base, TimestampMixin):
     last_opened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_event_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    @property
+    def display_label(self) -> str | None:
+        return (self.label or "").strip() or (self.external_cell_id or "").strip() or None

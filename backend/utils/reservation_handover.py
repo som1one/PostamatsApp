@@ -391,13 +391,14 @@ async def waited_for_unit(
 
 def prepare_pickup_rental(
     reservation: Reservation, existing: Rental | None, pin: str, now: datetime,
-    starts_at: datetime, *, waited: bool,
+    starts_at: datetime, *, cell_id: UUID, waited: bool,
 ) -> Rental:
     rental = existing if existing is not None else Rental(
         user_id=reservation.user_id, reservation_id=reservation.id,
         inventory_unit_id=reservation.inventory_unit_id, pickup_locker_id=reservation.locker_id,
     )
     rental.status = RentalStatus.PICKUP_READY
+    rental.pickup_cell_id = cell_id
     rental.pickup_pin = pin
     rental.starts_at = starts_at
     rental.planned_end_at = calculate_planned_end_at(

@@ -31,6 +31,9 @@ class Rental(Base, TimestampMixin):
         index=True,
         nullable=False,
     )
+    pickup_cell_id: Mapped[UUID | None] = mapped_column(
+        Uuid, ForeignKey("locker_cells.id", ondelete="SET NULL"), index=True, nullable=True,
+    )
     return_locker_id: Mapped[UUID | None] = mapped_column(
         Uuid,
         ForeignKey("locker_locations.id"),

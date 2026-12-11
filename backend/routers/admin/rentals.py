@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.database import get_db
@@ -51,7 +51,7 @@ from backend.utils.esi_client import (
     reserve_cell_with_pin,
     sync_cell_state,
 )
-from backend.utils.rental_return_flow import lock_return_cell_for_attempt
+from backend.utils.rental_return_flow import available_pickup_cell_for_return, lock_return_cell_for_attempt
 from backend.utils.reservation_handover import ACTIVE_RESERVATION_STATUSES
 from backend.utils.reservation_utils import (
     calculate_paid_reservation_expires_at,
@@ -66,7 +66,7 @@ from backend.utils.return_photos import (
 )
 from backend.utils.return_requests import (
     ACTIVE_RETURN_REQUEST_STATUSES,
-    claimed_return_cells,
+    return_matches_pickup,
     complete_return_at_cell,
     complete_return_request,
     get_active_return_request_for_rental,
@@ -277,29 +277,6 @@ async def _current_return_attempt(db: AsyncSession, rental: Rental) -> ReturnReq
     ):
         return attempt
     return None
-
-
-def _manual_placement_cells(unit: InventoryUnit, locker_id: UUID):
-    other_unit_in_cell = select(InventoryUnit.id).where(
-        InventoryUnit.locker_cell_id == LockerCell.id, InventoryUnit.id != unit.id,
-    ).exists()
-    # После ручной закладки ESI может уже показывать ячейку занятой.
-    # Оператор подтверждает содержимое, а мы исключаем чужой товар и заявки.
-    if unit.locker_cell_id is None:
-        available = LockerCell.status.in_((LockerCellStatus.VACANT, LockerCellStatus.OCCUPIED))
-    else:
-        available = and_(
-            LockerCell.id == unit.locker_cell_id,
-            LockerCell.status.in_(
-                (LockerCellStatus.VACANT, LockerCellStatus.OCCUPIED, LockerCellStatus.RESERVED)
-            ),
-        )
-    return select(LockerCell).where(
-        LockerCell.locker_id == locker_id,
-        available,
-        LockerCell.id.not_in(claimed_return_cells()),
-        ~other_unit_in_cell,
-    )
 
 
 async def _require_no_other_open_rental(db: AsyncSession, rental: Rental) -> None:
@@ -544,37 +521,26 @@ async def get_rental(
     detail["manualReturnPlacement"] = None
     if rental.status in _MANUAL_PLACEMENT_STATUSES and unit and unit.status in _MANUAL_RETURN_UNIT_STATUSES:
         attempt = await _current_return_attempt(db, rental)
-        if attempt is not None and rental.status in _MANUAL_RETURN_STATUSES:
-            return_cell = await db.get(LockerCell, attempt.cell_id)
-            attempt_locker = await db.get(LockerLocation, attempt.locker_id)
-            if return_cell is not None and attempt_locker is not None and return_cell.locker_id == attempt_locker.id:
+        # Keep the existing API shape for cached admin clients. There is at most one destination.
+        placement = {"lockerName": pickup_locker.name if pickup_locker else None, "cells": []}
+        if attempt is None:
+            if pickup_locker is not None and locker_can_take_bookings(pickup_locker):
+                cell = await available_pickup_cell_for_return(db, rental, unit, manual=True)
+                if cell is not None:
+                    placement["cells"].append({
+                        "id": str(cell.id), "label": cell.display_label,
+                        "size": cell.size, "occupied": cell.status == LockerCellStatus.OCCUPIED,
+                    })
+            detail["manualReturnPlacement"] = placement
+        elif rental.status in _MANUAL_RETURN_STATUSES and return_matches_pickup(rental, attempt):
+            pickup_cell = detail["rental"]["pickupCell"]
+            if pickup_cell is not None:
                 detail["manualReturn"] = {
-                    "requestId": str(attempt.id),
-                    "cellId": str(return_cell.id),
-                    "lockerName": attempt_locker.name,
-                    "cellLabel": return_cell.label or return_cell.external_cell_id or str(return_cell.id),
+                    "requestId": str(attempt.id), "cellId": pickup_cell["id"],
+                    "lockerName": placement["lockerName"], "cellLabel": pickup_cell["label"],
                 }
-        elif attempt is None:
-            locker = pickup_locker
-            if locker is not None:
-                cells = []
-                if locker_can_take_bookings(locker):
-                    cells = (await db.scalars(
-                        _manual_placement_cells(unit, locker.id)
-                        .order_by(LockerCell.label.asc().nulls_last(), LockerCell.external_cell_id.asc())
-                    )).all()
-                detail["manualReturnPlacement"] = {
-                    "lockerName": locker.name,
-                    "cells": [
-                        {
-                            "id": str(cell.id),
-                            "label": cell.label or cell.external_cell_id or str(cell.id),
-                            "size": cell.size,
-                            "occupied": cell.status == LockerCellStatus.OCCUPIED,
-                        }
-                        for cell in cells
-                    ],
-                }
+        else:
+            detail["manualReturnPlacement"] = placement
     # Собственные сроки аренды: сводка сверху карточки отвечает на «что с ней
     # сейчас», а эти поля — на «что уже произошло и когда».
     detail["timeline"] = {
@@ -672,6 +638,7 @@ async def defer_future_pickup(rental_id: str, request: Request, db: AsyncSession
         raise HTTPException(502, "Не удалось подтвердить смену кода в постамате.") from exc
 
     rental.pickup_pin = None
+    rental.pickup_cell_id = None
     rental.status = RentalStatus.SCHEDULED
     booking.status = ReservationStatus.PAYMENT_AUTHORIZED
     booking.expires_at = calculate_paid_reservation_expires_at(booking)
@@ -900,6 +867,8 @@ async def confirm_rental_returned(
     attempt = await get_latest_return_request(db, rid)
     if attempt is None or attempt.id != return_request_id:
         raise HTTPException(status_code=409, detail="Заявка на возврат изменилась. Обновите карточку аренды.")
+    if not return_matches_pickup(rental, attempt):
+        raise HTTPException(409, "Ячейка заявки отличается от ячейки выдачи. Требуется проверка.")
     if rental.status not in _MANUAL_RETURN_STATUSES or attempt.status not in _MANUAL_RETURN_ATTEMPT_STATUSES:
         raise HTTPException(status_code=409, detail="Эту аренду уже нельзя подтвердить вручную.")
 
@@ -909,6 +878,8 @@ async def confirm_rental_returned(
     cell = await lock_return_cell_for_attempt(db, attempt, unit)
     if cell is None:
         raise HTTPException(status_code=409, detail="Ячейку возврата уже использует другой заказ или товар.")
+    if not cell.supports_return or cell.status in (LockerCellStatus.FAULT, LockerCellStatus.DISABLED):
+        raise HTTPException(status_code=409, detail="Ячейка выдачи недоступна для возврата.")
     locker = await db.get(LockerLocation, attempt.locker_id)
     if locker is None:
         raise HTTPException(status_code=404, detail="Постамат не найден.")
@@ -965,10 +936,10 @@ async def accept_manual_rental_return(
     if locker is None or not locker_can_take_bookings(locker):
         raise HTTPException(status_code=409, detail="Постамат сейчас недоступен для аренды.")
     await ensure_locker_in_scope(db, cities, locker)
-    cell = await db.get(LockerCell, payload.cellId, with_for_update=True)
-    if cell is None or cell.locker_id != locker.id or await db.scalar(
-        _manual_placement_cells(unit, locker.id).where(LockerCell.id == cell.id)
-    ) is None:
+    if payload.cellId != rental.pickup_cell_id:
+        raise HTTPException(409, "Возврат возможен только в ячейку выдачи этой аренды.")
+    cell = await available_pickup_cell_for_return(db, rental, unit, manual=True, lock=True)
+    if cell is None:
         raise HTTPException(status_code=409, detail="Ячейка недоступна для возврата. Обновите карточку аренды.")
 
     await _protect_returned_cell(db, cell, previous_pins=(rental.pickup_pin,))

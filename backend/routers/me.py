@@ -43,6 +43,7 @@ from backend.utils.return_requests import (
     RETURN_INCIDENT_REASONS,
     complete_return_request,
     get_latest_return_request,
+    return_matches_pickup,
 )
 from backend.utils.return_photos import (
     RETURN_PHOTOS_MAX,
@@ -187,7 +188,8 @@ _RETURN_REQUEST_ERRORS: dict[str, tuple[int, str]] = {
     "RETURN_REVIEW_REQUIRED": (409, "RETURN_REVIEW_REQUIRED"),
     "LOCKER_NOT_FOUND": (404, "LOCKER_NOT_FOUND"),
     "LOCKER_OFFLINE": (409, "LOCKER_OFFLINE"),
-    "RETURN_LOCKER_DIFFERENT_CITY": (409, "RETURN_LOCKER_DIFFERENT_CITY"),
+    "RETURN_LOCKER_MISMATCH": (409, "RETURN_LOCKER_MISMATCH"),
+    "RETURN_PICKUP_CELL_UNKNOWN": (409, "RETURN_PICKUP_CELL_UNKNOWN"),
     "RETURN_CELL_NOT_AVAILABLE": (409, "RETURN_CELL_NOT_AVAILABLE"),
     "INVENTORY_NOT_FOUND": (500, "RETURN_REQUEST_FAILED"),
     # Код не удалось записать в постамат — заявки нет, показывать нечего.
@@ -844,7 +846,7 @@ async def request_rental_return(
     if rental.user_id != user.id:
         raise HTTPException(status_code=403, detail="RENTAL_FORBIDDEN")
 
-    return_locker_id = payload.lockerId or rental.return_locker_id or rental.pickup_locker_id
+    return_locker_id = payload.lockerId or rental.pickup_locker_id
 
     try:
         result = await start_rental_return(
@@ -1388,6 +1390,8 @@ async def confirm_pickup(
     prev_unit_status = unit.status if unit is not None else None
     prev_cell_id = unit.locker_cell_id if unit is not None else None
 
+    if cell is not None:
+        rental.pickup_cell_id = cell.id
     rental.status = RentalStatus.ACTIVE
     # Аренда стартует в момент фактического забора. День = 24 часа от
     # этого момента, а не от выбранного календарного дня. Поэтому
@@ -1552,6 +1556,8 @@ async def confirm_return(
     ).first()
     if return_request is None:
         raise HTTPException(status_code=409, detail="RETURN_REQUEST_NOT_FOUND")
+    if not return_matches_pickup(rental, return_request):
+        raise HTTPException(status_code=409, detail="RETURN_REVIEW_REQUIRED")
 
     if return_request.status not in (
         ReturnRequestStatus.CREATED,

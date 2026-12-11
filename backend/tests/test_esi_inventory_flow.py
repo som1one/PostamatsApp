@@ -147,6 +147,7 @@ class EsiInventoryFlowTests(unittest.IsolatedAsyncioTestCase):
                 user_id=user.id,
                 inventory_unit_id=unit.id,
                 pickup_locker_id=locker.id,
+                pickup_cell_id=cell.id if rental_status != RentalStatus.PICKUP_READY else None,
                 pickup_pin="1234",
                 status=rental_status,
                 planned_end_at=datetime.now(timezone.utc) + timedelta(days=1),
@@ -190,6 +191,7 @@ class EsiInventoryFlowTests(unittest.IsolatedAsyncioTestCase):
             cell = await db.get(LockerCell, ids["cell_id"])
 
             self.assertEqual(rental.status, RentalStatus.ACTIVE)
+            self.assertEqual(rental.pickup_cell_id, cell.id)
             self.assertEqual(unit.status, InventoryStatus.RENTED)
             self.assertIsNone(unit.locker_cell_id)
             self.assertEqual(cell.status, LockerCellStatus.VACANT)
@@ -211,6 +213,18 @@ class EsiInventoryFlowTests(unittest.IsolatedAsyncioTestCase):
             with patch(
                 "backend.utils.esi_webhook_handler.notify_inventory_awaiting_confirmation"
             ) as notify_mock:
+                other = LockerCell(
+                    id=uuid4(), locker_id=ids["locker_id"], label="A2", external_cell_id="A2",
+                    status=LockerCellStatus.VACANT,
+                )
+                db.add(other)
+                await db.commit()
+                await process_esi_webhook_payload(db, payload={
+                    "eventType": "return_cell_closed", "eventId": "foreign-door",
+                    "rentalId": str(rental.id), "lockerId": "LOCKER-001", "cellId": "A2",
+                })
+                self.assertEqual(rental.status, RentalStatus.RETURN_IN_PROGRESS)
+                notify_mock.assert_not_called()
                 await process_esi_webhook_payload(
                     db,
                     payload={
