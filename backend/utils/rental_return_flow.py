@@ -1,10 +1,10 @@
-"""Return flow bootstrap: choose a cell, write its PIN, persist a return request."""
+"""Start a return in the rental's pickup cell."""
 
 import logging
 from datetime import datetime, timezone
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.settings import settings
@@ -16,7 +16,6 @@ from backend.models.enums import (
     RentalStatus,
     ReturnRequestStatus,
 )
-from backend.models.inventory_movement import InventoryMovement
 from backend.models.inventory_unit import InventoryUnit
 from backend.models.locker_cell import LockerCell
 from backend.models.locker_location import LockerLocation
@@ -34,24 +33,14 @@ from backend.utils.return_requests import (
     ACTIVE_RETURN_REQUEST_STATUSES,
     RETURN_NEEDS_REVIEW,
     RETURN_TIMEOUT,
-    claimed_return_cells,
+    cell_is_claimed_for_return,
     fail_return_request,
     generate_return_deadline,
     get_active_return_request_for_rental,
     get_latest_return_request,
     return_cell_was_opened,
+    return_matches_pickup,
     serialize_return_request_payload,
-)
-
-# Юниты в этих статусах физически лежат в своей ячейке. RENTED/LOST/RETIRED
-# ячейку не занимают, даже если locker_cell_id ещё не обнулён (stale reference).
-_PHYSICALLY_PRESENT_UNIT_STATUSES = (
-    InventoryStatus.AVAILABLE,
-    InventoryStatus.RESERVED,
-    InventoryStatus.RETURN_PENDING,
-    InventoryStatus.AWAITING_CONFIRMATION,
-    InventoryStatus.MAINTENANCE,
-    InventoryStatus.DAMAGED,
 )
 
 
@@ -62,136 +51,45 @@ class ReturnRequestError(Exception):
         super().__init__(self.message)
 
 
-async def _find_home_return_cell(
-    db: AsyncSession,
-    *,
-    unit: InventoryUnit,
-    locker_id: UUID,
+async def available_pickup_cell_for_return(
+    db: AsyncSession, rental: Rental, unit: InventoryUnit, *, manual: bool = False, lock: bool = False,
 ) -> LockerCell | None:
-    """«Родная» ячейка: та, из которой товар забрали при выдаче.
-
-    Товар должен возвращаться в свою ячейку, поэтому она проверяется
-    первой. Статус ячейки в БД сразу после выдачи — гонка confirm-pickup,
-    вебхуков и reconcile со снапшотами железа: реальный кейс — возврат
-    через минуту после забора, когда reconcile успел перезаписать VACANT
-    на RESERVED («PIN назначен») или OPENED («дверь открыта»). Поэтому по
-    статусу отсекаем только FAULT/DISABLED, а безопасность обеспечивают
-    содержательные проверки:
-    - в ячейке не числится другой физически присутствующий юнит;
-    - на неё не смотрит чужой активный возврат (иначе мы перезапишем
-      его PIN на постамате);
-    - для не-VACANT статусов: после нашей выдачи в ячейку не оформляли
-      никакой возврат (даже проваленный — товар могли успеть положить).
-    Если ячейка непригодна — вернём None, и сработает общий подбор.
-    """
-    last_pickup_move = (
-        await db.scalars(
-            select(InventoryMovement)
-            .where(
-                InventoryMovement.inventory_unit_id == unit.id,
-                InventoryMovement.from_locker_id == locker_id,
-                InventoryMovement.from_cell_id.is_not(None),
-                InventoryMovement.to_status == InventoryStatus.RENTED,
-            )
-            .order_by(InventoryMovement.created_at.desc())
-            .limit(1)
-        )
-    ).first()
-    if last_pickup_move is None or last_pickup_move.from_cell_id is None:
+    if rental.pickup_cell_id is None:
         return None
-
-    cell = await db.get(LockerCell, last_pickup_move.from_cell_id)
+    cell = await db.get(LockerCell, rental.pickup_cell_id, with_for_update=lock, populate_existing=lock)
     if (
-        cell is None
-        or cell.locker_id != locker_id
-        or not cell.supports_return
-        or cell.status in (LockerCellStatus.FAULT, LockerCellStatus.DISABLED)
+        cell is None or cell.locker_id != rental.pickup_locker_id
+        or not cell.supports_return or not cell.display_label
+        or cell.status in (LockerCellStatus.DISABLED, LockerCellStatus.FAULT)
+        or unit.locker_cell_id not in (None, cell.id)
     ):
         return None
-
-    other_unit_inside = (
-        await db.scalars(
-            select(InventoryUnit.id)
-            .where(
-                InventoryUnit.locker_cell_id == cell.id,
-                InventoryUnit.id != unit.id,
-                InventoryUnit.status.in_(_PHYSICALLY_PRESENT_UNIT_STATUSES),
-            )
-            .limit(1)
-        )
-    ).first()
-    if other_unit_inside is not None:
+    if manual and (cell.status == LockerCellStatus.OPENED or (
+        cell.status == LockerCellStatus.RESERVED and unit.locker_cell_id != cell.id
+    )):
+        return None
+    if await cell_is_claimed_for_return(db, cell.id, excluding_rental_id=rental.id):
+        return None
+    other_unit = await db.scalar(select(InventoryUnit.id).where(
+        InventoryUnit.locker_cell_id == cell.id, InventoryUnit.id != unit.id,
+    ).limit(1))
+    if other_unit is not None:
         return None
 
-    if await db.scalar(claimed_return_cells().where(ReturnRequest.cell_id == cell.id).limit(1)):
-        return None
-
+    # ESI can still report the pickup PIN or an open door immediately after pickup.
+    # A subsequent return to that cell may represent a real item inside.
     if cell.status != LockerCellStatus.VACANT:
-        # «Сталый» не-VACANT статус принимаем, только если после нашей
-        # выдачи в эту ячейку не оформляли НИКАКОЙ возврат — даже
-        # проваленный. Провал заявки не гарантирует, что товар не положили
-        # физически (вебхук закрытия мог потеряться), а выдавать PIN на
-        # ячейку с чужим товаром нельзя. Настоящие фантомные статусы
-        # (рассинхрон с ESI без каких-либо возвратов) фильтр не задевает.
-        later_return = (
-            await db.scalars(
-                select(ReturnRequest.id)
-                .where(
-                    ReturnRequest.cell_id == cell.id,
-                    ReturnRequest.requested_at >= last_pickup_move.created_at,
-                )
-                .limit(1)
-            )
-        ).first()
+        picked_up_at = select(func.max(RentalEvent.created_at)).where(
+            RentalEvent.rental_id == rental.id, RentalEvent.event_type == "pickup_completed",
+        ).scalar_subquery()
+        later_return = await db.scalar(select(ReturnRequest.id).where(
+            ReturnRequest.cell_id == cell.id,
+            ReturnRequest.rental_id != rental.id,
+            ReturnRequest.requested_at >= func.coalesce(picked_up_at, rental.created_at),
+        ).limit(1))
         if later_return is not None:
             return None
-
     return cell
-
-
-async def _find_legacy_return_cell(
-    db: AsyncSession,
-    *,
-    unit: InventoryUnit,
-    locker_id: UUID,
-) -> LockerCell | None:
-    _PHYSICALLY_PRESENT_STATUSES = (
-        InventoryStatus.AVAILABLE,
-        InventoryStatus.RESERVED,
-        InventoryStatus.RETURN_PENDING,
-        InventoryStatus.AWAITING_CONFIRMATION,
-        InventoryStatus.MAINTENANCE,
-        InventoryStatus.DAMAGED,
-    )
-    occupied_cell_ids_subq = (
-        select(InventoryUnit.locker_cell_id)
-        .where(
-            InventoryUnit.locker_cell_id.is_not(None),
-            InventoryUnit.id != unit.id,
-            InventoryUnit.status.in_(_PHYSICALLY_PRESENT_STATUSES),
-        )
-        .subquery()
-    )
-    # Ячейки под чужими активными возвратами не трогаем — там уже
-    # выставлен чужой PIN на постамате.
-    stmt = (
-        select(LockerCell)
-        .join(InventoryMovement, InventoryMovement.from_cell_id == LockerCell.id)
-        .where(
-            InventoryMovement.inventory_unit_id == unit.id,
-            InventoryMovement.from_locker_id == locker_id,
-            InventoryMovement.from_cell_id.is_not(None),
-            InventoryMovement.to_status == InventoryStatus.RENTED,
-            LockerCell.locker_id == locker_id,
-            LockerCell.supports_return.is_(True),
-            LockerCell.status.not_in((LockerCellStatus.FAULT, LockerCellStatus.DISABLED)),
-            LockerCell.id.not_in(select(occupied_cell_ids_subq)),
-            LockerCell.id.not_in(claimed_return_cells()),
-        )
-        .order_by(InventoryMovement.created_at.desc())
-        .limit(1)
-    )
-    return (await db.scalars(stmt)).first()
 
 
 async def lock_return_cell_for_attempt(
@@ -201,10 +99,7 @@ async def lock_return_cell_for_attempt(
     cell = await db.get(LockerCell, attempt.cell_id, with_for_update=True, populate_existing=True)
     if cell is None or cell.locker_id != attempt.locker_id:
         return None
-    if await db.scalar(
-        claimed_return_cells(excluding_rental_id=attempt.rental_id)
-        .where(ReturnRequest.cell_id == cell.id).limit(1)
-    ):
+    if await cell_is_claimed_for_return(db, cell.id, excluding_rental_id=attempt.rental_id):
         return None
     if await db.scalar(select(ReturnRequest.id).where(
         ReturnRequest.cell_id == cell.id, ReturnRequest.requested_at > attempt.requested_at,
@@ -219,7 +114,7 @@ async def lock_return_cell_for_attempt(
 
 
 async def _expired_return_cell_is_closed(locker: LockerLocation, cell: LockerCell) -> bool:
-    if cell.status in (LockerCellStatus.FAULT, LockerCellStatus.DISABLED):
+    if not cell.supports_return or cell.status in (LockerCellStatus.FAULT, LockerCellStatus.DISABLED):
         raise ReturnRequestError("RETURN_CELL_NOT_OPERABLE")
     if settings.ESI_DEV_STUB:
         return True
@@ -249,34 +144,33 @@ async def start_rental_return(
     return_locker_id: UUID,
     retry_expired: bool = False,
 ) -> dict:
+    if return_locker_id != rental.pickup_locker_id:
+        raise ReturnRequestError("RETURN_LOCKER_MISMATCH")
     previous_attempt = None
-    if rental.status == RentalStatus.RETURN_IN_PROGRESS:
-        active_request = await get_active_return_request_for_rental(db, rental.id)
-        if active_request is None:
-            raise ReturnRequestError("RETURN_ALREADY_IN_PROGRESS")
-        if ensure_utc(active_request.deadline_at) > datetime.now(timezone.utc):
-            return await serialize_return_request_payload(db, active_request)
-        if not retry_expired:
-            raise ReturnRequestError("RETURN_PIN_EXPIRED")
-        previous_attempt = active_request
-    elif rental.status == RentalStatus.INCIDENT and retry_expired:
+    if rental.status == RentalStatus.INCIDENT and retry_expired:
         previous_attempt = await get_latest_return_request(db, rental.id)
         if (
             rental.cancel_reason != RETURN_TIMEOUT
             or previous_attempt is None
             or previous_attempt.status != ReturnRequestStatus.FAILED
             or previous_attempt.failure_reason != RETURN_TIMEOUT
+            or not return_matches_pickup(rental, previous_attempt)
         ):
             raise ReturnRequestError("RETURN_REVIEW_REQUIRED")
-    elif rental.status not in (RentalStatus.ACTIVE, RentalStatus.OVERDUE):
-        raise ReturnRequestError("INVALID_RENTAL_STATUS")
-
-    if previous_attempt is not None:
-        return_locker_id = previous_attempt.locker_id
-    else:
+    elif rental.status in (RentalStatus.ACTIVE, RentalStatus.OVERDUE, RentalStatus.RETURN_IN_PROGRESS):
         active_request = await get_active_return_request_for_rental(db, rental.id)
         if active_request is not None:
-            return await serialize_return_request_payload(db, active_request)
+            if not return_matches_pickup(rental, active_request):
+                raise ReturnRequestError("RETURN_REVIEW_REQUIRED")
+            if ensure_utc(active_request.deadline_at) > datetime.now(timezone.utc):
+                return await serialize_return_request_payload(db, active_request)
+            if not retry_expired:
+                raise ReturnRequestError("RETURN_PIN_EXPIRED")
+            previous_attempt = active_request
+        elif rental.status == RentalStatus.RETURN_IN_PROGRESS:
+            raise ReturnRequestError("RETURN_ALREADY_IN_PROGRESS")
+    else:
+        raise ReturnRequestError("INVALID_RENTAL_STATUS")
 
     locker = (
         await db.execute(select(LockerLocation).where(LockerLocation.id == return_locker_id))
@@ -290,21 +184,6 @@ async def start_rental_return(
     if unit is None:
         raise ReturnRequestError("INVENTORY_NOT_FOUND")
 
-    # Возврат разрешаем только в постамат того же города, где был получен товар.
-    # Это защищает от ситуаций, когда пользователь случайно (или намеренно)
-    # выбирает локер в другом городе через прямой API-вызов.
-    if return_locker_id != rental.pickup_locker_id:
-        pickup_locker = (
-            await db.execute(
-                select(LockerLocation).where(LockerLocation.id == rental.pickup_locker_id)
-            )
-        ).scalar_one_or_none()
-        if pickup_locker is not None and pickup_locker.city_id != locker.city_id:
-            raise ReturnRequestError("RETURN_LOCKER_DIFFERENT_CITY")
-
-    # Приоритет 1: «родная» ячейка — товар возвращается туда, откуда его
-    # забрали при выдаче. При возврате в другой постамат (разрешён в рамках
-    # города) движения выдачи там нет, и поиск сам вернёт None.
     if previous_attempt is not None:
         cell = await lock_return_cell_for_attempt(db, previous_attempt, unit)
         if (
@@ -326,58 +205,10 @@ async def start_rental_return(
             await db.commit()
             raise ReturnRequestError("RETURN_REVIEW_REQUIRED")
     else:
-        cell = await _find_home_return_cell(db, unit=unit, locker_id=return_locker_id)
-
-    if cell is None:
-        # Приоритет 2: любая реально пустая ячейка — статус VACANT и в ней
-        # не висит `InventoryUnit` с "физически присутствующим" статусом.
-        # Юниты со статусом RENTED/LOST/RETIRED не занимают ячейку физически,
-        # даже если locker_cell_id ещё не обнулён (stale reference).
-        # Ячейки под чужими активными возвратами исключаем даже если их
-        # статус в БД VACANT (рассинхрон) — иначе перезапишем чужой PIN.
-        occupied_cell_ids_subq = (
-            select(InventoryUnit.locker_cell_id)
-            .where(
-                InventoryUnit.locker_cell_id.is_not(None),
-                InventoryUnit.status.in_(_PHYSICALLY_PRESENT_UNIT_STATUSES),
-            )
-            .subquery()
-        )
-        stmt = (
-            select(LockerCell)
-            .where(
-                LockerCell.locker_id == return_locker_id,
-                LockerCell.supports_return.is_(True),
-                LockerCell.status == LockerCellStatus.VACANT,
-                LockerCell.id.not_in(select(occupied_cell_ids_subq)),
-                LockerCell.id.not_in(claimed_return_cells()),
-            )
-            .order_by(LockerCell.label.asc().nulls_last(), LockerCell.created_at.asc())
-            .limit(1)
-        )
-        cell = (await db.scalars(stmt)).first()
-    if cell is None:
-        legacy_cell = await _find_legacy_return_cell(
-            db,
-            unit=unit,
-            locker_id=return_locker_id,
-        )
-        if legacy_cell is not None:
-            cell = legacy_cell
-        else:
-            raise ReturnRequestError("RETURN_CELL_NOT_AVAILABLE")
-
-    if previous_attempt is None:
-        cell = await db.get(LockerCell, cell.id, with_for_update=True, populate_existing=True)
-        if cell is None or await db.scalar(claimed_return_cells().where(
-            ReturnRequest.cell_id == cell.id,
-        ).limit(1)):
-            raise ReturnRequestError("RETURN_CELL_NOT_AVAILABLE")
-        if await db.scalar(select(InventoryUnit.id).where(
-            InventoryUnit.locker_cell_id == cell.id,
-            InventoryUnit.id != unit.id,
-            InventoryUnit.status.in_(_PHYSICALLY_PRESENT_UNIT_STATUSES),
-        ).limit(1)):
+        if rental.pickup_cell_id is None:
+            raise ReturnRequestError("RETURN_PICKUP_CELL_UNKNOWN")
+        cell = await available_pickup_cell_for_return(db, rental, unit, lock=True)
+        if cell is None:
             raise ReturnRequestError("RETURN_CELL_NOT_AVAILABLE")
 
     now = datetime.now(timezone.utc)

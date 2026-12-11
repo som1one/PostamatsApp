@@ -634,7 +634,10 @@ async def confirm_reservation(
         # ESI_HTTP_ERROR / ESI_RESERVE_FAILED / прочее — серверная ошибка ESI.
         raise HTTPException(status_code=502, detail=code) from exc
 
-    rental = prepare_pickup_rental(reservation, existing_rental, pickup_pin, now, starts_at, waited=waited)
+    rental = prepare_pickup_rental(
+        reservation, existing_rental, pickup_pin, now, starts_at,
+        cell_id=inventory_unit.locker_cell_id, waited=waited,
+    )
     reservation.status = ReservationStatus.CONFIRMED
     reservation.confirmed_at = now
     # Бронь могла дождаться вещи уже после проверки оператором (AVAILABLE):

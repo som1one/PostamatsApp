@@ -37,6 +37,7 @@ from backend.utils.return_requests import (
     complete_return_request,
     fail_return_request,
     return_cell_was_opened,
+    return_matches_pickup,
 )
 from backend.utils.scheduler_loop import run_scheduler_loop
 
@@ -211,6 +212,7 @@ async def _restore_forgotten_return_pins(
         if (
             rental is None or rental.status != RentalStatus.RETURN_IN_PROGRESS
             or request.status not in ACTIVE_RETURN_REQUEST_STATUSES
+            or not return_matches_pickup(rental, request)
             or return_cell_was_opened(request, cell)
         ):
             continue

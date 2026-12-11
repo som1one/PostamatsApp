@@ -50,7 +50,7 @@ from backend.utils.lockers_utils import (
     load_products_by_ids,
     serialize_locker_location,
 )
-from backend.utils.return_requests import claimed_return_cells
+from backend.utils.return_requests import cell_is_claimed_for_return
 
 router = APIRouter(prefix="/api/admin/lockers", tags=["admin-lockers"])
 
@@ -505,7 +505,7 @@ async def admin_assign_inventory_unit(
     if unit.locker_cell_id == cell.id:
         product = await db.get(Product, unit.product_id)
         return {"data": {"cell": _serialize_cell(cell, unit, product)}}
-    if await db.scalar(claimed_return_cells().where(ReturnRequest.cell_id == cell.id).limit(1)):
+    if await cell_is_claimed_for_return(db, cell.id):
         raise HTTPException(status_code=409, detail="Ячейка зарезервирована под возврат")
 
     prev_cell = await db.get(LockerCell, unit.locker_cell_id) if unit.locker_cell_id else None

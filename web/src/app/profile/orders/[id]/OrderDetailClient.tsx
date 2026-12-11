@@ -25,7 +25,6 @@ import { PageHeader } from "@/components/PageHeader";
 import { RequireAuth } from "@/components/RequireAuth";
 import { StatusPill } from "@/components/StatusPill";
 import { Surface } from "@/components/Surface";
-import { YandexMap } from "@/components/YandexMap";
 import { ApiError } from "@/shared/api/client";
 import {
   authorizePaymentDevStub,
@@ -34,7 +33,6 @@ import {
   confirmRentalPickup,
   confirmReservation,
   extendRental,
-  fetchAllLockers,
   fetchMyReservations,
   fetchPayment,
   fetchRentalExtensionOptions,
@@ -45,7 +43,6 @@ import {
   requestRentalReturn,
 } from "@/shared/api/endpoints";
 import type {
-  Locker,
   RentalDetail,
   RentalExtensionOption,
   RentalExtensionOptions,
@@ -248,10 +245,6 @@ function OrderDetailContent({ id }: { id: string }) {
   // постаматом. Кнопка «Открыть» в подтверждении загорается через 3 с.
   const [openConfirmId, setOpenConfirmId] = useState<string | null>(null);
   const [openCountdown, setOpenCountdown] = useState(0);
-  const [returnLockers, setReturnLockers] = useState<Locker[]>([]);
-  const [returnLockerId, setReturnLockerId] = useState("");
-  const returnLockerIdRef = useRef("");
-  const [returnLockersLoading, setReturnLockersLoading] = useState(false);
   // Dialog for cancelling a paid reservation (payment_authorized)
   const [showRefundDialog, setShowRefundDialog] = useState(false);
   const [pendingCancelId, setPendingCancelId] = useState<string | null>(null);
@@ -374,10 +367,6 @@ function OrderDetailContent({ id }: { id: string }) {
     }, 1000);
     return () => window.clearTimeout(timer);
   }, [openConfirmId, openCountdown]);
-
-  useEffect(() => {
-    returnLockerIdRef.current = returnLockerId;
-  }, [returnLockerId]);
 
   // Возврат из ЮKassa после оплаты продления (?extensionPaymentId=...) и
   // переход из списка заказов с просьбой сразу открыть диалог (?extend=1).
@@ -562,8 +551,10 @@ function OrderDetailContent({ id }: { id: string }) {
         setError("Срок кода истёк. Если товар ещё у вас, получите новый код в заказе.");
       } else if (err instanceof ApiError && err.code === "LOCKER_OFFLINE") {
         setError("Постамат сейчас офлайн. Попробуйте позже.");
-      } else if (err instanceof ApiError && err.code === "RETURN_CELL_NOT_AVAILABLE") {
-        setError("В постамате нет свободных ячеек для возврата. Попробуйте позже.");
+      } else if (err instanceof ApiError && ["RETURN_CELL_NOT_AVAILABLE", "RETURN_CELL_NOT_OPERABLE"].includes(err.code || "")) {
+        setError("Ячейка выдачи сейчас недоступна для возврата. Обратитесь в поддержку.");
+      } else if (err instanceof ApiError && err.code === "RETURN_PICKUP_CELL_UNKNOWN") {
+        setError("Не удалось определить ячейку выдачи. Обратитесь в поддержку.");
       } else if (
         err instanceof ApiError &&
         (err.code === "RETURN_PIN_SYNC_FAILED" || err.code === "ESI_NOT_CONFIGURED")
@@ -877,8 +868,10 @@ function OrderDetailContent({ id }: { id: string }) {
     (status === "return_in_progress" && isPast(order.data.returnRequest?.expiresAt, nowMs))
     || (status === "incident" && order.data.cancelReason === "return_timeout")
   );
-  const returnUnderReview = !isReservation && status === "incident"
-    && order.data.cancelReason === "return_needs_review";
+  const returnUnderReview = !isReservation && (
+    (status === "incident" && order.data.cancelReason === "return_needs_review") ||
+    (status === "return_in_progress" && order.detail && !order.detail.returnRequest)
+  );
 
   return (
     <>
@@ -1042,6 +1035,12 @@ function OrderDetailContent({ id }: { id: string }) {
                   <div className="meta-line">
                     <span>Адрес</span>
                     <strong>{order.detail.pickupLocker.address}</strong>
+                  </div>
+                ) : null}
+                {order.detail?.pickupCell?.label ? (
+                  <div className="meta-line">
+                    <span>Ячейка выдачи и возврата</span>
+                    <strong>{order.detail.pickupCell.label}</strong>
                   </div>
                 ) : null}
                 {order.detail?.startsAt && ["active", "overdue", "return_in_progress", "completed", "cancelled"].includes(order.data.status) ? (

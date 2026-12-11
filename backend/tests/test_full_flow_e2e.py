@@ -332,11 +332,17 @@ class FullFlowE2ETests(unittest.IsolatedAsyncioTestCase):
             cell_db = await db.get(LockerCell, self.cell_id)
 
             self.assertEqual(rental_db.status, RentalStatus.ACTIVE)
+            self.assertEqual(rental_db.pickup_cell_id, self.cell_id)
             self.assertEqual(unit_db.status, InventoryStatus.RENTED)
             self.assertIsNone(unit_db.locker_cell_id)
             self.assertEqual(cell_db.status, LockerCellStatus.VACANT)
 
         # 13) Финальная проверка: клиент видит свою активную аренду
+        detail = await self.client.get(f"/me/rentals/{rental_id}", headers=auth_h)
+        self.assertEqual(detail.status_code, 200, detail.text)
+        pickup_cell = _envelope(detail)["rental"]["pickupCell"]
+        self.assertEqual((pickup_cell["id"], pickup_cell["label"]), (str(self.cell_id), "A1"))
+
         r = await self.client.get("/me/rentals", headers=auth_h)
         self.assertEqual(r.status_code, 200, r.text)
         rentals_data = _envelope(r)
@@ -354,6 +360,8 @@ class FullFlowE2ETests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(r.status_code, 200, r.text)
         return_payload = _envelope(r)["return"]
+        self.assertEqual(return_payload["cellId"], pickup_cell["id"])
+        self.assertEqual(return_payload["cellLabel"], pickup_cell["label"])
         # PIN-флоу возврата: заявка создаётся в created, ячейка резервируется
         # с PIN-кодом; дверь откроется после ввода PIN на постамате.
         self.assertEqual(return_payload["status"], "created")

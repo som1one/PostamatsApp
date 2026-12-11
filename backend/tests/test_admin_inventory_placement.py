@@ -3,7 +3,7 @@ from datetime import datetime, timezone, timedelta
 from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -274,6 +274,26 @@ class AdminInventoryPlacementTests(unittest.IsolatedAsyncioTestCase):
                     _make_request(), self.cell_id, payload, db
                 )
             self.assertEqual(getattr(ctx.exception, "status_code", None), 409)
+
+    async def test_place_keeps_pickup_cell_free_for_outstanding_rental(self):
+        async with TestSessionLocal() as db:
+            user = User(id=uuid4(), phone="+79999999001")
+            unit = InventoryUnit(id=uuid4(), product_id=self.product_id, status=InventoryStatus.RENTED)
+            now = datetime.now(timezone.utc)
+            rental = Rental(
+                user_id=user.id, inventory_unit_id=unit.id, pickup_locker_id=self.locker_id,
+                pickup_cell_id=self.cell_id, status=RentalStatus.ACTIVE, starts_at=now,
+                planned_end_at=now + timedelta(days=1),
+            )
+            db.add_all([user, unit, rental])
+            await db.commit()
+            payload = AdminPlaceProductInCellPayload(productId=self.product_id)
+            with self.assertRaises(HTTPException) as ctx:
+                await inventory_router.place_product_in_cell(_make_request(), self.cell_id, payload, db)
+            self.assertEqual(ctx.exception.status_code, 409)
+            self.assertIsNone(unit.locker_cell_id)
+            cell = await db.get(LockerCell, self.cell_id)
+            self.assertEqual(cell.status, LockerCellStatus.VACANT)
 
     async def test_take_for_service_marks_maintenance_and_frees_cell(self):
         async with TestSessionLocal() as db:
@@ -654,6 +674,7 @@ class AdminInventoryPlacementTests(unittest.IsolatedAsyncioTestCase):
                 user_id=user.id,
                 inventory_unit_id=unit.id,
                 pickup_locker_id=self.locker_id,
+                pickup_cell_id=self.cell_id,
                 status=RentalStatus.RETURN_IN_PROGRESS,
                 starts_at=datetime.now(timezone.utc) - timedelta(days=1),
                 planned_end_at=datetime.now(timezone.utc) + timedelta(hours=10),

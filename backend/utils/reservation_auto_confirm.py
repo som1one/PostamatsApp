@@ -183,7 +183,10 @@ async def _confirm_reservation(db, reservation: Reservation, now: datetime) -> N
     waited = starts_at <= now and await waited_for_unit(
         db, reservation, inventory_unit.id
     )
-    rental = prepare_pickup_rental(reservation, existing, pickup_pin, now, starts_at, waited=waited)
+    rental = prepare_pickup_rental(
+        reservation, existing, pickup_pin, now, starts_at,
+        cell_id=inventory_unit.locker_cell_id, waited=waited,
+    )
     reservation.status = ReservationStatus.CONFIRMED
     reservation.confirmed_at = now
     # После проверки оператором вещь числится AVAILABLE — с этого момента

@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from backend.core.settings import settings
+from backend.core.rental_pickup_cells import ensure_rental_pickup_cells
 
 engine = create_async_engine(settings.ASYNC_DB_URL)
 SessionLocal = async_sessionmaker(
@@ -242,6 +243,7 @@ async def init_db():
         import_module(module_name)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(ensure_rental_pickup_cells)
         try:
             await _ensure_inventory_last_check_column(conn)
         except Exception:

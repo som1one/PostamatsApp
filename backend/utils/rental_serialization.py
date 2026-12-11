@@ -4,6 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.models.inventory_unit import InventoryUnit
+from backend.models.locker_cell import LockerCell
 from backend.models.locker_location import LockerLocation
 from backend.models.payment import Payment
 from backend.models.product import Product
@@ -13,7 +14,11 @@ from backend.models.enums import PaymentStatus, PaymentType, RentalStatus
 from backend.models.product_filter import ProductFilter
 from backend.models.reservation import Reservation
 from backend.utils.bonus_ledger import bonus_accrued_for_rental, bonus_spent_for_reservation
-from backend.utils.return_requests import get_active_return_request_for_rental, serialize_return_request_payload
+from backend.utils.return_requests import (
+    get_active_return_request_for_rental,
+    return_matches_pickup,
+    serialize_return_request_payload,
+)
 from backend.utils.return_photos import (
     ReturnReportView,
     load_return_report_view,
@@ -113,7 +118,7 @@ async def serialize_active_return_request(
 ) -> dict | None:
     """Активная (ещё не завершённая) заявка на возврат — для владельца аренды."""
     request = await get_active_return_request_for_rental(db, rental.id)
-    if request is None:
+    if request is None or not return_matches_pickup(rental, request):
         return None
     return await serialize_return_request_payload(db, request)
 
@@ -128,6 +133,7 @@ async def serialize_rental_detail(
     unit = await db.get(InventoryUnit, rental.inventory_unit_id)
     product = await db.get(Product, unit.product_id) if unit and unit.product_id else None
     locker = await db.get(LockerLocation, rental.pickup_locker_id)
+    pickup_cell = await db.get(LockerCell, rental.pickup_cell_id) if rental.pickup_cell_id else None
 
     cover_url = None
     if product and product.cover_file_id:
@@ -185,7 +191,6 @@ async def serialize_rental_detail(
     ]
 
     res = await db.get(Reservation, rental.reservation_id) if rental.reservation_id else None
-    active_return_request = await get_active_return_request_for_rental(db, rental.id)
 
     prod_payload = {
         "id": str(product.id) if product else "",
@@ -215,14 +220,15 @@ async def serialize_rental_detail(
                 "name": locker.name if locker else None,
                 "address": locker.address if locker else None,
             },
+            "pickupCell": {
+                "id": str(pickup_cell.id),
+                "label": pickup_cell.display_label,
+                "status": pickup_cell.status.value,
+            } if pickup_cell is not None and pickup_cell.locker_id == rental.pickup_locker_id else None,
             "paymentSummary": payment_summary,
             "events": events_out,
             "reservationId": str(res.id) if res else None,
-            "returnRequest": (
-                await serialize_return_request_payload(db, active_return_request)
-                if active_return_request is not None
-                else None
-            ),
+            "returnRequest": await serialize_active_return_request(db, rental),
             "returnReport": serialize_client_return_report(rental, return_report_view),
         }
     }

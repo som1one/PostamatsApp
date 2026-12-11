@@ -370,6 +370,7 @@ export type RentalDetail = {
     name?: string | null;
     address?: string | null;
   };
+  pickupCell?: { id: string; label: string | null; status: string } | null;
   paymentSummary: {
     preauthAmount: number;
     capturedAmount: number;
