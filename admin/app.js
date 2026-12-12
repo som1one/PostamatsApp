@@ -5294,6 +5294,7 @@ const inventoryProductList = document.getElementById("inventory-product-list");
 const inventoryProductEmpty = document.getElementById("inventory-product-empty");
 const inventoryPlaceComment = document.getElementById("inventory-place-comment");
 const inventoryPlaceSubmit = document.getElementById("inventory-place-submit");
+const inventoryPlaceWithoutOpening = document.getElementById("inventory-place-without-opening");
 const inventoryServiceModal = document.getElementById("inventory-service-modal");
 const inventoryServiceCellInfo = document.getElementById("inventory-service-cell-info");
 const inventoryServiceTarget = document.getElementById("inventory-service-target");
@@ -5566,7 +5567,7 @@ function renderInventoryProductList() {
   if (!products.length) {
     inventoryProductList.innerHTML = "";
     inventoryProductEmpty.classList.remove("hidden");
-    inventoryPlaceSubmit.disabled = true;
+    syncInventoryPlaceButtons();
     return;
   }
   inventoryProductEmpty.classList.add("hidden");
@@ -5604,20 +5605,18 @@ function renderInventoryProductList() {
       `;
     })
     .join("");
-  updateInventoryPlaceSubmitLabel();
+  syncInventoryPlaceButtons();
 }
 
-function updateInventoryPlaceSubmitLabel() {
+function syncInventoryPlaceButtons() {
   if (!inventoryPlaceSubmit) return;
-  const selected = (state.inventory.products || []).find(
-    (p) => p.id === state.inventory.selectedProductId,
+  const selected = (state.inventory.products || []).some(
+    (product) => product.id === state.inventory.selectedProductId,
   );
-  if (selected) {
-    inventoryPlaceSubmit.disabled = false;
-    inventoryPlaceSubmit.textContent = `Положить «${selected.name}» в ячейку`;
-  } else {
-    inventoryPlaceSubmit.disabled = true;
-    inventoryPlaceSubmit.textContent = "Положить в ячейку";
+  const disabled = !selected || state.inventory.isPlacing;
+  inventoryPlaceSubmit.disabled = disabled;
+  if (inventoryPlaceWithoutOpening) {
+    inventoryPlaceWithoutOpening.disabled = disabled;
   }
 }
 
@@ -5633,7 +5632,7 @@ function inventoryOpenPlaceModal(cellId) {
   if (inventoryPlaceCellInfo) {
     inventoryPlaceCellInfo.textContent = `Ячейка: ${cell.label || cell.externalCellId || "—"}`;
   }
-  updateInventoryPlaceSubmitLabel();
+  syncInventoryPlaceButtons();
   modalBackdrop.classList.remove("hidden");
   hideAllModals();
   inventoryPlaceModal.classList.remove("hidden");
@@ -5687,7 +5686,7 @@ function hideAllModals() {
   if (inventoryServiceModal) inventoryServiceModal.classList.add("hidden");
 }
 
-async function inventoryPlaceSelectedProduct() {
+async function inventoryPlaceSelectedProduct(openCell) {
   if (state.inventory.isPlacing) return;
   const cellId = state.inventory.activeCellId;
   const productId = state.inventory.selectedProductId;
@@ -5700,7 +5699,7 @@ async function inventoryPlaceSelectedProduct() {
   );
   const productLabel = selectedProduct?.name || "Товар";
   state.inventory.isPlacing = true;
-  inventoryPlaceSubmit.disabled = true;
+  syncInventoryPlaceButtons();
   try {
     await authorizedRequest(
       `/api/admin/inventory/cells/${encodeURIComponent(cellId)}/place`,
@@ -5710,6 +5709,7 @@ async function inventoryPlaceSelectedProduct() {
         body: JSON.stringify({
           productId,
           comment: (inventoryPlaceComment?.value || "").trim() || null,
+          openCell,
         }),
       },
     );
@@ -5721,7 +5721,7 @@ async function inventoryPlaceSelectedProduct() {
     showToast("error", error.message || "Не удалось положить товар");
   } finally {
     state.inventory.isPlacing = false;
-    inventoryPlaceSubmit.disabled = !state.inventory.selectedProductId;
+    syncInventoryPlaceButtons();
   }
 }
 
@@ -5920,7 +5920,10 @@ if (inventoryProductOnlyActive) {
   });
 }
 if (inventoryPlaceSubmit) {
-  inventoryPlaceSubmit.addEventListener("click", inventoryPlaceSelectedProduct);
+  inventoryPlaceSubmit.addEventListener("click", () => inventoryPlaceSelectedProduct(true));
+}
+if (inventoryPlaceWithoutOpening) {
+  inventoryPlaceWithoutOpening.addEventListener("click", () => inventoryPlaceSelectedProduct(false));
 }
 if (inventoryServiceSubmit) {
   inventoryServiceSubmit.addEventListener("click", inventoryTakeForService);
