@@ -8,6 +8,7 @@ export const metadata: Metadata = {
   alternates: { canonical: "/franchise" },
   openGraph: {
     url: "/franchise",
+    images: [{ url: "/franchise/point.webp", alt: "Пример размещения постамата НаПрокатБеру" }],
     title: "Франшиза naprokatberu — бизнес на аренде вещей через постаматы",
     description:
       "Постаматы с товарами в аренду как готовый бизнес: низкий порог входа, выручка без персонала, поддержка запуска под ключ.",
