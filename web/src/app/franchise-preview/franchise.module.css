@@ -4,6 +4,7 @@
   --gap: clamp(14px, 1.5vw, 22px);
   --pad: clamp(24px, 3vw, 44px);
   --curve: clamp(22px, 2.4vw, 36px);
+  padding: clamp(14px, 2vw, 32px) 0 clamp(36px, 5vw, 72px);
   background: white;
   color: var(--black);
   font: 500 16px/1.5 Manrope, Arial, sans-serif;
@@ -13,22 +14,16 @@
 .page :is(button,input,select,textarea) { font: inherit; color: inherit; letter-spacing: inherit; }
 .page :is(a,button,summary) { transition: background .2s, color .2s, transform .2s; }
 .page :focus-visible { outline: 3px solid #3475de; outline-offset: 3px; }
-.page :is(section,footer) { scroll-margin-top: 24px; }
+.page section { scroll-margin-top: 110px; }
 .page svg { flex: none; }
 .wrap { width: min(91%, 1320px); margin: auto; }
-.header, .footer, .plan > div, .actions, .header nav, .brand,
+.plan > div, .actions,
 .page .red, .page .light, .page .dark, .page .share, .pill, .role li, .role h3,
 .note, .edit, .page summary, .page dl > div, .controls label, .controls small {
   display: flex;
   align-items: center;
 }
-.header, .footer, .plan > div, .page summary, .page dl > div, .controls label, .controls small { justify-content: space-between; }
-.header { min-height: 92px; gap: 20px; position: relative; z-index: 3; }
-.brand { font-weight: 800; font-size: 28px; letter-spacing: -.065em; line-height: 1; }
-.brand img { margin: 3px 0 0 -2px; }
-.header nav { gap: clamp(20px, 2.6vw, 44px); font-weight: 650; font-size: 15px; }
-.header nav a:hover, .footer a:not(.brand):hover { color: var(--red); }
-.menu { display: none; background: none; padding: 4px; }
+.plan > div, .page summary, .page dl > div, .controls label, .controls small { justify-content: space-between; }
 .page .red, .page .dark, .page .light, .page .share {
   justify-content: center;
   font-size: 16px;
@@ -191,10 +186,8 @@
 .form input[type="checkbox"] { width: 18px; height: 18px; margin: 0; accent-color: var(--red); }
 .form span[role="alert"] { color: #a00013; }
 .form p { margin: 0; white-space: pre-line; font-size: 16px; }
-.footer { padding: 44px 0; font-size: 15px; gap: 15px; }
 
 @media (max-width: 1140px) {
-  .header nav { gap: 16px; font-size: 14px; }
   .wrap { width: 94%; }
   .page .red, .page .light { min-height: 52px; font-size: 15px; padding: 0 18px; }
   .metrics article { padding-inline: 6%; }
@@ -204,22 +197,6 @@
   .result .actions { row-gap: 0; }
 }
 @media (max-width: 960px) {
-  .header { min-height: 78px; gap: 14px; }
-  .header .dark { margin-left: auto; }
-  .menu { display: grid; place-items: center; }
-  .header nav { display: none; }
-  .header nav.open {
-    display: grid;
-    gap: 0;
-    position: absolute;
-    top: 100%;
-    width: 100%;
-    padding: 12px 24px;
-    background: white;
-    box-shadow: 0 14px 24px #151e331a;
-    border-radius: 16px;
-  }
-  .header nav a { padding: 14px 0; font-size: 17px; }
   .page h1 { font-size: 5.2vw; }
   .copy p { text-wrap: pretty; max-width: 48%; }
   .copy .actions { gap: 8px; }
@@ -233,14 +210,9 @@
   .cells div { font-size: 13px; padding: 8px; }
   .photo img { object-position: 54% center; }
   .contact { gap: 4%; }
-  .footer { font-size: 13px; }
 }
 @media (max-width: 780px) {
   .wrap { width: min(94%, 610px); }
-  .header { min-height: 70px; gap: 9px; }
-  .brand { font-size: 21px; }
-  .brand img { width: 37px; height: 37px; }
-  .header .dark { font-size: 13px; min-height: 39px; padding: 0 15px; gap: 5px; }
   .copy { padding: 28px 5% 0; }
   .pill { font-size: 12px; padding: 7px 12px; }
   .page h1 { font-size: min(9.55vw, 57px); margin: 18px 0 14px; }
@@ -264,7 +236,6 @@
   .plan .dark { order: 1; align-self: start; }
   .plan ol { grid-template-columns: 1fr 1fr; margin: 0; font-size: 14px; }
   .plan li { padding: 0; }
-  .footer { flex-direction: column; }
   .page h2 { font-size: clamp(30px,7vw,40px); }
   .section > h2 { margin-bottom: 22px; }
   .page .intro { margin: -4px 0 20px; }
@@ -276,14 +247,9 @@
   .controls { font-size: 16px; }
   .choices button { font-size: clamp(11px,3vw,15px); }
   .choices { gap: 5px; }
-  .footer { padding: 24px 0; align-items: center; }
 }
 @media (max-width: 400px) {
   .page { --pad: 17px; }
-  .header .dark svg { display: none; }
-  .header .dark { padding: 0 11px; font-size: 12px; }
-  .menu { padding: 2px; }
-  .brand { font-size: 19px; }
   .copy p { font-size: 14px; }
   .copy .actions a { gap: 4px; }
   .demo, .result { font-size: 13px; }
@@ -292,6 +258,4 @@
 @media (max-width: 355px) {
   .copy .actions svg { display: none; }
   .choices button { font-size: 10px; }
-  .brand { font-size: 17px; }
-  .header { gap: 5px; }
 }

@@ -15,7 +15,7 @@ describe("franchise estimate", () => {
   it("round-trips just the estimate fields in shared links", () => {
     const params = new URLSearchParams("count=5&city=l&scenario=high");
     const options = readOptions(params);
-    const link = new URL(estimateLink("https://example.org/franchise?name=Alice#top", options));
+    const link = new URL(estimateLink("https://example.org/franchise-preview?name=Alice#top", options));
     expect(link.searchParams.toString()).toEqual(params.toString());
     expect(link.hash).toBe("#calculator");
     expect(readOptions(link.searchParams)).toEqual(options);
