@@ -453,6 +453,21 @@ class CatalogAvailability:
     next_date: date | None = None
 
 
+async def minimum_rental_days(db: AsyncSession, product_ids: list[UUID]) -> dict[UUID, int]:
+    # Витрина оформляет аренду посуточно. Берём самый короткий активный
+    # тариф товара, чтобы не обещать окно, в которое тариф не помещается.
+    return dict((await db.execute(
+        select(PricePlan.product_id, func.min(PricePlan.duration_value))
+        .where(
+            PricePlan.product_id.in_(product_ids),
+            PricePlan.is_active.is_(True),
+            PricePlan.duration_type == "day",
+            PricePlan.duration_value > 0,
+        )
+        .group_by(PricePlan.product_id)
+    )).all())
+
+
 async def load_catalog_availability(
     db: AsyncSession,
     product_ids: list[UUID],
@@ -468,7 +483,7 @@ async def load_catalog_availability(
         HANDOVER_READY_UNIT_STATUSES,
         UNKNOWN_RETURN,
         bookable_unit_locations,
-        latest_booking_pickup,
+        pickup_day_end,
         load_booking_conflicts,
     )
 
@@ -477,18 +492,7 @@ async def load_catalog_availability(
     now = now or datetime.now(timezone.utc)
     today = now.astimezone(LOCAL_DAY_TZ).date()
 
-    # Витрина оформляет аренду посуточно. Берём самый короткий активный
-    # тариф товара, чтобы не обещать окно, в которое тариф не помещается.
-    minimum_days = dict((await db.execute(
-        select(PricePlan.product_id, func.min(PricePlan.duration_value))
-        .where(
-            PricePlan.product_id.in_(product_ids),
-            PricePlan.is_active.is_(True),
-            PricePlan.duration_type == "day",
-            PricePlan.duration_value > 0,
-        )
-        .group_by(PricePlan.product_id)
-    )).all())
+    minimum_days = await minimum_rental_days(db, product_ids)
     if not minimum_days:
         return {}
 
@@ -547,7 +551,7 @@ async def load_catalog_availability(
         if any(end == UNKNOWN_RETURN for _, end in conflicts[unit.id]):
             continue
         for blocked_from, blocked_until in sorted(conflicts[unit.id]):
-            if latest_booking_pickup(start, now) + duration <= blocked_from:
+            if pickup_day_end(start) + duration <= blocked_from:
                 break
             if blocked_until > start:
                 start = day_at_or_after(blocked_until)
@@ -609,7 +613,7 @@ async def product_calendar_availability(
 ) -> tuple[list[str], dict[str, int]]:
     """Занятые дни и максимальный срок, который помещается на одном экземпляре."""
     from backend.utils.reservation_handover import (
-        UNKNOWN_RETURN, latest_booking_pickup, load_bookable_units, load_booking_conflicts,
+        UNKNOWN_RETURN, pickup_day_end, load_bookable_units, load_booking_conflicts,
     )
 
     units = await load_bookable_units(db, locker_id=locker_id, product_id=product_id)
@@ -644,7 +648,7 @@ async def product_calendar_availability(
     for offset in range(61):
         day = today + timedelta(days=offset)
         start = max(now, datetime.combine(day, time.min, tzinfo=LOCAL_DAY_TZ))
-        latest = latest_booking_pickup(start, now)
+        latest = pickup_day_end(start)
         max_days = 0
         for ranges in conflicts.values():
             next_conflict = min((a for a, b in ranges if b > start), default=None)

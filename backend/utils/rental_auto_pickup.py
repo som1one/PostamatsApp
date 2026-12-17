@@ -25,9 +25,8 @@ from backend.models.inventory_unit import InventoryUnit
 from backend.models.locker_cell import LockerCell
 from backend.models.rental import Rental
 from backend.models.rental_event import RentalEvent
-from backend.models.reservation import Reservation
 from backend.utils.inventory_tracking import add_inventory_movement
-from backend.utils.reservation_utils import calculate_planned_end_at
+from backend.utils.reservation_handover import set_pickup_times
 from backend.utils.scheduler_loop import run_scheduler_loop
 
 logger = logging.getLogger(__name__)
@@ -84,18 +83,7 @@ async def auto_confirm_opened_pickups() -> None:
                 prev_cell_id = unit.locker_cell_id if unit is not None else None
 
                 rental.status = RentalStatus.ACTIVE
-                # Аренда стартует сейчас (момент авто-подтверждения).
-                rental.starts_at = now
-
-                # Пересчитываем planned_end_at от фактического старта.
-                if rental.reservation_id is not None:
-                    reservation = await db.get(Reservation, rental.reservation_id)
-                    if reservation is not None:
-                        rental.planned_end_at = calculate_planned_end_at(
-                            now,
-                            reservation.duration_type,
-                            reservation.duration_value,
-                        )
+                await set_pickup_times(db, rental, now)
 
                 if unit is not None:
                     unit.status = InventoryStatus.RENTED

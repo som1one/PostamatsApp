@@ -397,10 +397,10 @@ class ReservationHandoverTests(unittest.IsolatedAsyncioTestCase):
             for day in ("2026-12-04", "2026-12-05", "2026-12-06"):
                 self.assertEqual(limits[day], 0)
             self.assertNotIn("2026-12-07", limits)
-            # Вечером 3-го поздняя оплата и получение могут сдвинуть возврат на 5-е.
+            # Вечером 3-го можно взять на сутки, если успеть забрать до полуночи.
             catalog_clock.now.return_value = pickup - timedelta(days=1, hours=4)
             evening = (await self.client.get(f"/products/{self.product_id}/busy-dates")).json()["data"]
-            self.assertEqual(evening["maxRentalDaysByStartDate"]["2026-12-03"], 0)
+            self.assertEqual(evening["maxRentalDaysByStartDate"]["2026-12-03"], 1)
             async with SessionLocal() as db:
                 before = await _get_available_inventory_unit(
                     self.locker_id, self.product_id, db,
@@ -437,6 +437,96 @@ class ReservationHandoverTests(unittest.IsolatedAsyncioTestCase):
             card = response.json()["data"]["products"][0]
             self.assertEqual((card["availableLockerCount"], card["availableUnitCount"]), (0, 0))
             self.assertEqual(card["nextAvailableDate"], "2026-12-07")
+
+    async def test_ps5_available_until_midnight_one_day_before_booking(self):
+        pickup = _msk_midnight(2)
+        cutoff = pickup - timedelta(days=1)
+        await self._seed_unit_in_cell(InventoryStatus.RESERVED)
+        await self._seed_paid_reservation(user_id=self.holder_id, pickup_at=pickup)
+        auth = await self._login_customer()
+        clocks = [self.enterContext(patch(f"{module}.datetime", wraps=datetime)) for module in (
+            "backend.routers.reservation", "backend.routers.products",
+            "backend.utils.products_utils", "backend.utils.lockers_utils", "backend.routers.me",
+        )]
+        admin = self.enterContext(patch("backend.routers.admin.inventory.get_current_admin", new_callable=AsyncMock))
+        admin.return_value = (SimpleNamespace(id=uuid4(), role=AdminRole.SUPER_ADMIN), None)
+        payload = {"productId": str(self.product_id), "lockerId": str(self.locker_id),
+                   "durationType": "day", "durationValue": 1}
+
+        for now, expected in ((cutoff, 0), (cutoff - timedelta(seconds=1), 1)):
+            for clock in clocks:
+                clock.now.return_value = now
+            day = now.astimezone(MSK).date().isoformat()
+            card = (await self.client.get("/products")).json()["data"]["products"][0]
+            self.assertEqual(card["availableUnitCount"], expected)
+            calendar = (await self.client.get(f"/products/{self.product_id}/busy-dates")).json()["data"]
+            self.assertEqual(calendar["maxRentalDaysByStartDate"][day], expected)
+            stock = await self.client.get(f"/lockers/{self.locker_id}/availability")
+            self.assertEqual(len(stock.json()["data"]["items"]), expected)
+            lockers = await self.client.get("/lockers/?hasAvailableItems=true")
+            self.assertEqual(lockers.json()["meta"]["total"], expected)
+            cells = await self.client.get(f"/api/admin/inventory/lockers/{self.locker_id}/cells")
+            self.assertEqual(cells.json()["data"]["cells"][0]["currentUnit"]["availableToday"], bool(expected))
+            price = await self.client.get(f"/products/{self.product_id}/pricing", params={
+                "lockerId": str(self.locker_id), "startDate": day,
+            })
+            self.assertEqual(price.status_code, 200 if expected else 409, price.text)
+            if expected:
+                self.assertTrue(price.json()["data"]["pickupBeforeMidnight"])
+                longer = await self.client.get(f"/products/{self.product_id}/pricing", params={
+                    "lockerId": str(self.locker_id), "startDate": day, "durationValue": 2,
+                })
+                self.assertEqual(longer.status_code, 409, longer.text)
+            for endpoint in ("/reservations/quote", "/reservations"):
+                response = await self.client.post(endpoint, headers=auth, json=payload)
+                self.assertEqual(response.status_code, 200 if expected else 409, response.text)
+
+        reservation = response.json()["data"]["reservation"]
+        self.assertEqual(datetime.fromisoformat(reservation["expiresAt"]), cutoff)
+        response = await self.client.post(f"/reservations/{reservation['id']}/confirm", headers=auth, json={})
+        self.assertEqual(response.status_code, 200, response.text)
+        rental = await self._get_rental_for(UUID(reservation["id"]))
+        self.assertEqual(_utc(rental.pickup_expires_at), cutoff)
+        self.assertLess(_utc(rental.planned_end_at), pickup)
+        for clock in clocks:
+            clock.now.return_value = cutoff
+        for action in ("open-cell", "confirm-pickup"):
+            response = await self.client.post(f"/me/rentals/{rental.id}/{action}", headers=auth)
+            self.assertEqual(response.status_code, 409, response.text)
+            self.assertEqual(response.json()["detail"], "PICKUP_EXPIRED")
+
+        # Если ячейку уже открыли, позднее подтверждение допустимо,
+        # но не переносит плановый возврат за начало следующей брони.
+        async with SessionLocal() as db:
+            opened = await db.get(Rental, rental.id)
+            opened.status = RentalStatus.PICKUP_OPENED
+            await db.commit()
+        for clock in clocks:
+            clock.now.return_value = cutoff + timedelta(minutes=5)
+        response = await self.client.post(f"/me/rentals/{rental.id}/confirm-pickup", headers=auth)
+        self.assertEqual(response.status_code, 200, response.text)
+        active = await self._get_rental_for(UUID(reservation["id"]))
+        self.assertEqual(_utc(active.planned_end_at), pickup)
+
+    async def test_auto_confirm_caps_pickup_and_does_not_issue_late_pin(self):
+        cutoff = _msk_midnight(1)
+        await self._seed_unit_in_cell(InventoryStatus.RESERVED)
+        await self._seed_paid_reservation(user_id=self.holder_id, pickup_at=cutoff + timedelta(days=1))
+        customer = await self._seed_user("+79991115555")
+        early = await self._seed_paid_reservation(user_id=customer, pickup_at=cutoff - timedelta(hours=1))
+        await auto_confirm_paid_reservations(now=cutoff - timedelta(minutes=5))
+        rental = await self._get_rental_for(early)
+        self.assertEqual(_utc(rental.pickup_expires_at), cutoff)
+        async with SessionLocal() as db:
+            rental = await db.get(Rental, rental.id)
+            rental.status = RentalStatus.CANCELLED
+            await db.commit()
+        late = await self._seed_paid_reservation(user_id=customer, pickup_at=cutoff - timedelta(minutes=3))
+        with patch("backend.utils.reservation_auto_confirm.reserve_cell_with_pin", new_callable=AsyncMock) as pin:
+            await auto_confirm_paid_reservations(now=cutoff)
+            pin.assert_not_awaited()
+        self.assertIsNone(await self._get_rental_for(late))
+        self.assertEqual(_utc((await self._get_reservation(late)).expires_at), cutoff)
 
     async def test_defer_issued_pickup_preserves_paid_order_and_opens_earlier_rental(self):
         pickup = _msk_midnight(2)

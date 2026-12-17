@@ -49,6 +49,7 @@ from backend.utils.esi_client import (
 from backend.utils.reservation_handover import (
     booking_occupied_until,
     prepare_pickup_rental,
+    pickup_limit_before_next_booking,
     claim_next_booking_notice,
     find_unit_for_period,
     get_handover_blocker,
@@ -305,11 +306,17 @@ async def create_reservation(
         duration_value=payload.durationValue,
         quoted_amount=minor_to_major_decimal(quoted_amount_minor),
         preauth_amount=minor_to_major_decimal(quoted_amount_minor),
+        created_at=now,
         expires_at=payment_by,
         # Дата выдачи: фронт передал в /reservations или confirm. Хранится
         # в UTC. Используется на confirm для инициализации rental.starts_at.
         pickup_at=d_start if payload.startAt is not None else None,
     )
+    pickup_limit = await pickup_limit_before_next_booking(
+        db, reservation, now=now, source_reservation_id=payload.sourceReservationId,
+    )
+    if pickup_limit is not None:
+        reservation.expires_at = min(payment_by, pickup_limit)
     if unit.status == InventoryStatus.AVAILABLE:
         unit.status = InventoryStatus.RESERVED
     db.add(reservation)
@@ -607,6 +614,9 @@ async def confirm_reservation(
     if not locker_can_take_bookings(locker):
         raise HTTPException(status_code=409, detail="LOCKER_NOT_BOOKABLE")
 
+    pickup_limit = await pickup_limit_before_next_booking(db, reservation, now=now)
+    if pickup_limit is not None and now >= pickup_limit:
+        raise HTTPException(status_code=409, detail="RESERVATION_EXPIRED")
     pickup_pin = generate_pickup_pin()
 
     starts_at = ensure_utc(reservation.pickup_at) if reservation.pickup_at is not None else now
@@ -636,7 +646,7 @@ async def confirm_reservation(
 
     rental = prepare_pickup_rental(
         reservation, existing_rental, pickup_pin, now, starts_at,
-        cell_id=inventory_unit.locker_cell_id, waited=waited,
+        cell_id=inventory_unit.locker_cell_id, waited=waited, pickup_limit=pickup_limit,
     )
     reservation.status = ReservationStatus.CONFIRMED
     reservation.confirmed_at = now

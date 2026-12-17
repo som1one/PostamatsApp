@@ -6,15 +6,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.database import get_db
 from backend.models.city import City
-from backend.models.enums import InventoryStatus, LockerStatus
-from backend.models.inventory_unit import InventoryUnit
-from backend.models.locker_cell import LockerCell
+from backend.models.enums import LockerStatus
 from backend.models.locker_location import LockerLocation
 from backend.models.price_plan import PricePlan
 from backend.models.product import Product
 from backend.models.product_filter import ProductFilter
 from backend.utils.lockers_utils import (
-    LOCKER_CELL_STATUSES_BLOCKING_AVAILABILITY,
     aggregate_available_inventory_by_product,
     fetch_min_price_plans_by_product,
     load_locker_availability_counts,
@@ -146,16 +143,6 @@ async def get_lockers(
         except ValueError:
             raise HTTPException(status_code=400, detail="INVALID_CITY_ID")
 
-    lockers_with_avail = (
-        select(LockerCell.locker_id)
-        .join(InventoryUnit, InventoryUnit.locker_cell_id == LockerCell.id)
-        .where(
-            InventoryUnit.status == InventoryStatus.AVAILABLE,
-            LockerCell.status.not_in(LOCKER_CELL_STATUSES_BLOCKING_AVAILABILITY),
-        )
-        .distinct()
-    )
-
     try:
         if city_uuid is not None:
             city = await db.get(City, city_uuid)
@@ -173,10 +160,12 @@ async def get_lockers(
             # точку, не удаляя её и не теряя историю аренд. Если клиент
             # явно запросил `status=offline` — отдадим, как и просили.
             conditions.append(LockerLocation.status != LockerStatus.OFFLINE)
-        if hasAvailableItems is True:
-            conditions.append(LockerLocation.id.in_(lockers_with_avail))
-        elif hasAvailableItems is False:
-            conditions.append(~LockerLocation.id.in_(lockers_with_avail))
+        counts = None
+        if hasAvailableItems is not None:
+            candidates = await db.scalars(select(LockerLocation.id).where(*conditions))
+            counts = await load_locker_availability_counts(db, list(candidates))
+            has_stock = LockerLocation.id.in_(list(counts))
+            conditions.append(has_stock if hasAvailableItems else ~has_stock)
 
         where_clause = and_(*conditions) if conditions else true()
 
@@ -197,7 +186,8 @@ async def get_lockers(
         raise HTTPException(status_code=500, detail="LOCKERS_FETCH_FAILED")
 
     locker_ids = [loc.id for loc in locations]
-    counts = await load_locker_availability_counts(db, locker_ids)
+    if counts is None:
+        counts = await load_locker_availability_counts(db, locker_ids)
     lockers_payload = [
         serialize_locker_location(
             loc,
@@ -231,8 +221,6 @@ async def get_locker(
         if not locker:
             raise HTTPException(status_code=404, detail="LOCKER_NOT_FOUND")
 
-        counts = await load_locker_availability_counts(db, [locker.id])
-        pc, uc = counts.get(locker.id, (0, 0))
         product_counts = await aggregate_available_inventory_by_product(db, locker.id, None)
         product_ids = list(product_counts.keys())
         products = await load_products_by_ids(db, product_ids)
@@ -248,7 +236,7 @@ async def get_locker(
         return {
             "data": {
                 "locker": {
-                    **serialize_locker_location(locker, pc, uc),
+                    **serialize_locker_location(locker, len(product_counts), sum(product_counts.values())),
                     "products": products_payload,
                 }
             },

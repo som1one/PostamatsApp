@@ -209,7 +209,7 @@ function CheckoutContent() {
 
       const confirmationUrl = preauth.confirmation?.confirmationUrl;
       if (confirmationUrl) {
-        window.location.href = confirmationUrl;
+        window.location.assign(confirmationUrl);
       } else {
         // Если URL подтверждения не пришёл — переходим на страницу ожидания
         router.push("/payment/return");
@@ -489,7 +489,9 @@ function CheckoutContent() {
           </div>
 
           <div className="checkout-note">
-            После оплаты мы закрепим комплект за вами в выбранном постамате и подготовим выдачу.
+            {pricing?.pickupBeforeMidnight
+              ? "На комплект есть следующая бронь. Заберите его до конца выбранного дня по Москве. Учитывайте часы работы постамата и срок выдачи в заказе."
+              : "После оплаты мы закрепим комплект за вами в выбранном постамате и подготовим выдачу."}
           </div>
         </Surface>
       </div>

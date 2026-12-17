@@ -113,6 +113,7 @@ from backend.utils.rental_serialization import serialize_rental_detail, serializ
 from backend.utils.reservation_handover import (
     get_handover_blocker,
     release_unit_from_reservation,
+    set_pickup_times,
 )
 from backend.utils.reservation_utils import (
     calculate_paid_reservation_expires_at,
@@ -1194,6 +1195,16 @@ async def cancel_rental_before_pickup(
     return response
 
 
+def _check_pickup_deadline(rental: Rental, *, completing: bool = False) -> None:
+    # Не ждём минутного тика отмены. Уже открывший ячейку может завершить забор.
+    if (
+        (not completing or rental.status == RentalStatus.PICKUP_READY)
+        and rental.pickup_expires_at is not None
+        and ensure_utc(rental.pickup_expires_at) <= datetime.now(timezone.utc)
+    ):
+        raise HTTPException(status_code=409, detail="PICKUP_EXPIRED")
+
+
 @router.post("/rentals/{rental_id}/open-cell")
 async def open_pickup_cell(
     rental_id: UUID,
@@ -1219,6 +1230,7 @@ async def open_pickup_cell(
 
     if rental.status not in (RentalStatus.PICKUP_READY, RentalStatus.PICKUP_OPENED):
         raise HTTPException(status_code=409, detail="RENTAL_NOT_PICKUP_READY")
+    _check_pickup_deadline(rental)
 
     # Запрет открывать ячейку раньше выбранной пользователем даты выдачи.
     # Допускаем доступ за 1 час до фактического `starts_at`, чтобы клиент
@@ -1331,6 +1343,7 @@ async def confirm_pickup(
         }
     if rental.status not in (RentalStatus.PICKUP_READY, RentalStatus.PICKUP_OPENED):
         raise HTTPException(status_code=409, detail="RENTAL_NOT_PICKUP_READY")
+    _check_pickup_deadline(rental, completing=True)
 
     # Запрет подтверждать забор раньше выбранной даты выдачи. Допуск
     # 1 час до фактического `starts_at` — тот же, что у /open-cell.
@@ -1395,19 +1408,7 @@ async def confirm_pickup(
     if cell is not None:
         rental.pickup_cell_id = cell.id
     rental.status = RentalStatus.ACTIVE
-    # Аренда стартует в момент фактического забора. День = 24 часа от
-    # этого момента, а не от выбранного календарного дня. Поэтому
-    # пересчитываем `starts_at` и `planned_end_at` здесь, переопределяя
-    # ранее проставленные при confirm-reservation значения.
-    rental.starts_at = now
-    if rental.reservation_id is not None:
-        reservation = await db.get(Reservation, rental.reservation_id)
-        if reservation is not None:
-            rental.planned_end_at = calculate_planned_end_at(
-                now,
-                reservation.duration_type,
-                reservation.duration_value,
-            )
+    await set_pickup_times(db, rental, now)
 
     if unit is not None:
         unit.status = InventoryStatus.RENTED

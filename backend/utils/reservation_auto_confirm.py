@@ -53,6 +53,7 @@ from backend.utils.esi_client import (
 )
 from backend.utils.reservation_handover import (
     prepare_pickup_rental,
+    pickup_limit_before_next_booking,
     get_handover_blocker,
     waited_for_unit,
 )
@@ -162,6 +163,12 @@ async def _confirm_reservation(db, reservation: Reservation, now: datetime) -> N
         )
         return
 
+    pickup_limit = await pickup_limit_before_next_booking(db, reservation, now=now)
+    if pickup_limit is not None and now >= pickup_limit:
+        # После этого прохода шедулер обработает возврат оплаты за пропущенную выдачу.
+        reservation.expires_at = pickup_limit
+        await db.commit()
+        return
     pickup_pin = generate_pickup_pin()
     await reserve_cell_with_pin(
         db,
@@ -185,7 +192,7 @@ async def _confirm_reservation(db, reservation: Reservation, now: datetime) -> N
     )
     rental = prepare_pickup_rental(
         reservation, existing, pickup_pin, now, starts_at,
-        cell_id=inventory_unit.locker_cell_id, waited=waited,
+        cell_id=inventory_unit.locker_cell_id, waited=waited, pickup_limit=pickup_limit,
     )
     reservation.status = ReservationStatus.CONFIRMED
     reservation.confirmed_at = now

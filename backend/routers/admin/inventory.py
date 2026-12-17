@@ -42,6 +42,7 @@ from backend.utils.esi_client import (
     sync_cell_state,
 )
 from backend.utils.inventory_tracking import add_inventory_movement
+from backend.utils.lockers_utils import available_cell_units
 from backend.utils.products_utils import load_media_files_by_ids, public_media_url
 from backend.utils.return_photos import (
     load_latest_returned_rentals,
@@ -94,6 +95,7 @@ def _serialize_cell_with_unit(
     product: Product | None,
     cover_url: str | None,
     last_return: dict | None = None,
+    available_today: bool | None = None,
 ) -> dict:
     return {
         "id": str(cell.id),
@@ -106,6 +108,7 @@ def _serialize_cell_with_unit(
             {
                 "id": str(unit.id),
                 "status": unit.status.value,
+                "availableToday": available_today,
                 "serialNumber": unit.serial_number,
                 "productId": str(unit.product_id),
                 "productName": product.name if product else "",
@@ -313,6 +316,7 @@ async def list_inventory_locker_cells(
 
     last_returns = await _load_last_returns(db, list(units_by_cell.values()))
 
+    available = await available_cell_units(db, [locker_id])
     payload_cells = []
     for cell in cells:
         unit = units_by_cell.get(cell.id)
@@ -327,6 +331,7 @@ async def list_inventory_locker_cells(
                 product,
                 cover_url,
                 last_return=last_returns.get(unit.id) if unit is not None else None,
+                available_today=unit.id in available if unit is not None else None,
             )
         )
 

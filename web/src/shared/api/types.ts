@@ -117,6 +117,7 @@ export type PricingQuote = {
   durationValue: number;
   /** Дата выдачи YYYY-MM-DD, от которой посчитана цена по дням недели. */
   startDate?: string;
+  pickupBeforeMidnight?: boolean;
   currency: string;
   baseAmount: number;
   discountAmount: number;

@@ -5399,6 +5399,9 @@ function renderInventoryCells() {
     .map((cell) => {
       const occupied = Boolean(cell.currentUnit);
       const unitStatus = occupied ? String(cell.currentUnit?.status || "") : "";
+      const displayStatus = ["available", "reserved"].includes(unitStatus) && cell.currentUnit?.availableToday != null
+        ? (cell.currentUnit.availableToday ? "available" : "reserved")
+        : unitStatus;
       const isAwaitingConfirmation = unitStatus === "awaiting_confirmation";
       const cellLabel = cell.label || cell.externalCellId || "\u2014";
       let cover = occupied && cell.currentUnit?.coverUrl
@@ -5454,7 +5457,7 @@ function renderInventoryCells() {
           )}">${escapeHtml(cell.currentUnit.productName || "\u0411\u0435\u0437 \u043d\u0430\u0437\u0432\u0430\u043d\u0438\u044f")}</p>`
         : `<p class="cell-card__product-name muted-inline">\u0421\u0432\u043e\u0431\u043e\u0434\u043d\u043e</p>`;
       const unitStatusPill = occupied
-        ? `<div class="cell-card__status-row">${renderStatusPill(unitStatus)}</div>`
+        ? `<div class="cell-card__status-row">${renderStatusPill(displayStatus)}</div>`
         : "";
       let action = occupied
         ? `<button type="button" class="table-danger-button cell-card__action" data-inventory-action="open-service" data-cell-id="${escapeHtml(

@@ -1,8 +1,9 @@
-from collections import Counter
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.models.enums import InventoryStatus, LockerCellStatus
@@ -15,38 +16,50 @@ from backend.models.product import Product
 LOCKER_CELL_STATUSES_BLOCKING_AVAILABILITY = frozenset()
 
 
-def is_inventory_available_in_cell(cell: LockerCell, unit: InventoryUnit) -> bool:
-    if unit.locker_cell_id != cell.id:
-        return False
-    if unit.status != InventoryStatus.AVAILABLE:
-        return False
-    if cell.status in LOCKER_CELL_STATUSES_BLOCKING_AVAILABILITY:
-        return False
-    return True
+async def available_cell_units(
+    db: AsyncSession, locker_ids: list[UUID], product_id: UUID | None = None,
+) -> dict[UUID, tuple[UUID, UUID]]:
+    """Доступные сегодня экземпляры по ID, с постаматом и товаром."""
+    from backend.utils.products_utils import minimum_rental_days
+    from backend.utils.reservation_handover import (
+        HANDOVER_READY_UNIT_STATUSES, load_booking_conflicts, pickup_day_end,
+    )
+
+    if not locker_ids:
+        return {}
+    stmt = (
+        select(InventoryUnit, LockerCell.locker_id)
+        .join(LockerCell, InventoryUnit.locker_cell_id == LockerCell.id)
+        .where(
+            LockerCell.locker_id.in_(locker_ids),
+            InventoryUnit.status.in_(HANDOVER_READY_UNIT_STATUSES),
+            LockerCell.status.not_in((LockerCellStatus.DISABLED, LockerCellStatus.FAULT)),
+            LockerCell.status.not_in(LOCKER_CELL_STATUSES_BLOCKING_AVAILABILITY),
+        )
+    )
+    if product_id is not None:
+        stmt = stmt.where(InventoryUnit.product_id == product_id)
+    rows = (await db.execute(stmt)).all()
+    if not rows:
+        return {}
+    now = datetime.now(timezone.utc)
+    minimum = await minimum_rental_days(db, list({unit.product_id for unit, _ in rows}))
+    conflicts = await load_booking_conflicts(db, [unit for unit, _ in rows], now=now)
+    available = {}
+    for unit, locker_id in rows:
+        end = pickup_day_end(now) + timedelta(days=minimum.get(unit.product_id, 1))
+        if all(end <= start or until <= now for start, until in conflicts[unit.id]):
+            available[unit.id] = (locker_id, unit.product_id)
+    return available
 
 
 async def load_locker_availability_counts(
     db: AsyncSession, locker_ids: list[UUID]
 ) -> dict[UUID, tuple[int, int]]:
-    if not locker_ids:
-        return {}
-    stmt = (
-        select(
-            LockerCell.locker_id,
-            func.count(func.distinct(InventoryUnit.product_id)).label("product_count"),
-            func.count(InventoryUnit.id).label("unit_count"),
-        )
-        .select_from(LockerCell)
-        .join(InventoryUnit, InventoryUnit.locker_cell_id == LockerCell.id)
-        .where(
-            LockerCell.locker_id.in_(locker_ids),
-            InventoryUnit.status == InventoryStatus.AVAILABLE,
-            LockerCell.status.not_in(LOCKER_CELL_STATUSES_BLOCKING_AVAILABILITY),
-        )
-        .group_by(LockerCell.locker_id)
-    )
-    result = await db.execute(stmt)
-    return {row.locker_id: (row.product_count, row.unit_count) for row in result}
+    counts = defaultdict(Counter)
+    for locker_id, product_id in (await available_cell_units(db, locker_ids)).values():
+        counts[locker_id][product_id] += 1
+    return {key: (len(products), sum(products.values())) for key, products in counts.items()}
 
 
 def serialize_locker_location(
@@ -76,39 +89,25 @@ async def aggregate_available_inventory_by_product(
     product_id_filter: UUID | None,
     include_placed: bool = False,
 ) -> dict[UUID, int]:
-    cells = (await db.scalars(select(LockerCell).where(LockerCell.locker_id == locker_id))).all()
-    if not cells:
-        return {}
-    cell_by_id = {c.id: c for c in cells}
-    cell_ids = list(cell_by_id.keys())
+    if not include_placed:
+        units = await available_cell_units(db, [locker_id], product_id_filter)
+        return dict(Counter(product_id for _, product_id in units.values()))
 
-    stmt = select(InventoryUnit).where(
-        InventoryUnit.locker_cell_id.in_(cell_ids),
+    stmt = (
+        select(InventoryUnit.product_id)
+        .join(LockerCell, InventoryUnit.locker_cell_id == LockerCell.id)
+        .where(
+            LockerCell.locker_id == locker_id,
+            LockerCell.status.not_in(LOCKER_CELL_STATUSES_BLOCKING_AVAILABILITY),
+            InventoryUnit.status.in_((
+                InventoryStatus.AVAILABLE, InventoryStatus.RESERVED,
+                InventoryStatus.RENTED, InventoryStatus.RETURN_PENDING,
+            )),
+        )
     )
-    if include_placed:
-        stmt = stmt.where(InventoryUnit.status.in_((
-            InventoryStatus.AVAILABLE,
-            InventoryStatus.RESERVED,
-            InventoryStatus.RENTED,
-            InventoryStatus.RETURN_PENDING,
-        )))
-    else:
-        stmt = stmt.where(InventoryUnit.status == InventoryStatus.AVAILABLE)
     if product_id_filter is not None:
         stmt = stmt.where(InventoryUnit.product_id == product_id_filter)
-
-    units = (await db.scalars(stmt)).all()
-    counts: Counter[UUID] = Counter()
-    for unit in units:
-        cell = cell_by_id.get(unit.locker_cell_id) if unit.locker_cell_id else None
-        if cell is None:
-            continue
-        if not include_placed and not is_inventory_available_in_cell(cell, unit):
-            continue
-        if include_placed and cell.status in LOCKER_CELL_STATUSES_BLOCKING_AVAILABILITY:
-            continue
-        counts[unit.product_id] += 1
-    return dict(counts)
+    return dict(Counter(await db.scalars(stmt)))
 
 
 async def fetch_min_price_plans_by_product(

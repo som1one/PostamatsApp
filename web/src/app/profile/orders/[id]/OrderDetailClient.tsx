@@ -606,6 +606,8 @@ function OrderDetailContent({ id }: { id: string }) {
           // Бэкенд может вернуть детализацию (startsAt). Кнопка и так
           // должна была быть disabled — это страховка на гонке часов.
           setError("Ячейку можно открыть только в назначенное время. Обновите страницу через минуту.");
+        } else if (err.code === "PICKUP_EXPIRED") {
+          setError("Срок получения истёк. Обновите страницу, чтобы проверить статус заказа.");
         } else if (err.code === "LOCKER_OFFLINE") {
           setError(
             "Постамат сейчас офлайн. Попробуйте чуть позже — в ночные часы устройство может уходить в режим обслуживания.",
@@ -642,6 +644,8 @@ function OrderDetailContent({ id }: { id: string }) {
     } catch (err) {
       if (err instanceof ApiError && err.code === "PICKUP_NOT_YET_AVAILABLE") {
         setError("Получить PIN можно только в назначенное время. Обновите страницу через минуту.");
+      } else if (err instanceof ApiError && err.code === "PICKUP_EXPIRED") {
+        setError("Срок получения истёк. Обновите страницу, чтобы проверить статус заказа.");
       } else if (err instanceof ApiError && err.code === "RENTAL_NOT_PICKUP_READY") {
         setError("Не удалось получить PIN. Обновите страницу.");
       } else if (

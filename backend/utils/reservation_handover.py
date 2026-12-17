@@ -103,11 +103,59 @@ def latest_booking_pickup(start: datetime, booked_at: datetime, payment_by: date
     )
 
 
+def pickup_day_end(start: datetime) -> datetime:
+    """Исключающая граница выдачи в выбранный день по Москве."""
+    local = start.astimezone(LOCAL_DAY_TZ)
+    return local.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+
+
 def booking_occupied_until(
     start: datetime, booked_at: datetime, duration_type: str, duration_value: int, *,
-    payment_by: datetime | None = None,
+    payment_by: datetime | None = None, existing: bool = False,
 ) -> datetime:
-    return calculate_planned_end_at(latest_booking_pickup(start, booked_at, payment_by), duration_type, duration_value)
+    # Для новой посуточной аренды можно ограничить получение полуночью.
+    # Уже обещанные окна учитываем целиком, не сдвигая чужую выдачу.
+    if duration_type.strip().lower() == "day" and not existing:
+        latest = pickup_day_end(start)
+    else:
+        latest = latest_booking_pickup(start, booked_at, payment_by)
+    return calculate_planned_end_at(latest, duration_type, duration_value)
+
+
+async def daily_pickup_limit(
+    db: AsyncSession, *, unit_id: UUID, start: datetime, days: int, now: datetime,
+    exclude_reservation_id: UUID | None = None,
+) -> datetime | None:
+    """До какого момента можно забрать вещь и сохранить полные сутки аренды."""
+    stmt = select(Reservation.pickup_at).where(
+        Reservation.inventory_unit_id == unit_id,
+        Reservation.status.in_(ACTIVE_RESERVATION_STATUSES),
+        Reservation.pickup_at > ensure_utc(start),
+        or_(Reservation.expires_at > now, Reservation.status == ReservationStatus.PAYMENT_AUTHORIZED),
+    )
+    if exclude_reservation_id is not None:
+        stmt = stmt.where(Reservation.id != exclude_reservation_id)
+    next_pickup = await db.scalar(stmt.order_by(Reservation.pickup_at).limit(1))
+    if next_pickup is None:
+        return None
+    next_day = ensure_utc(next_pickup).astimezone(LOCAL_DAY_TZ).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    return ensure_utc(next_day - timedelta(days=days))
+
+
+async def pickup_limit_before_next_booking(
+    db: AsyncSession, reservation: Reservation, *, now: datetime,
+    source_reservation_id: UUID | None = None,
+) -> datetime | None:
+    if reservation.duration_type.strip().lower() != "day":
+        return None
+    return await daily_pickup_limit(
+        db, unit_id=reservation.inventory_unit_id,
+        start=ensure_utc(reservation.pickup_at or reservation.created_at),
+        days=reservation.duration_value, now=now,
+        exclude_reservation_id=source_reservation_id or reservation.id,
+    )
 
 
 def bookable_unit_locations():
@@ -196,6 +244,7 @@ async def load_booking_conflicts(
         start = ensure_utc(reservation.pickup_at or reservation.created_at)
         end = booking_occupied_until(
             start, ensure_utc(reservation.created_at), reservation.duration_type, reservation.duration_value,
+            existing=True,
             payment_by=ensure_utc(reservation.expires_at) if reservation.status != ReservationStatus.PAYMENT_AUTHORIZED else None,
         )
         conflicts[reservation.inventory_unit_id].append((start, end))
@@ -389,9 +438,22 @@ async def waited_for_unit(
     return (await db.scalars(stmt)).first() is not None
 
 
+async def set_pickup_times(db: AsyncSession, rental: Rental, now: datetime) -> None:
+    # Ячейку могли открыть вовремя, а подтверждение получить уже после полуночи.
+    # Задержка подтверждения не должна сдвигать возврат на следующую бронь.
+    start = min(now, ensure_utc(rental.pickup_expires_at)) if rental.pickup_expires_at else now
+    rental.starts_at = start
+    if rental.reservation_id is not None:
+        reservation = await db.get(Reservation, rental.reservation_id)
+        if reservation is not None:
+            rental.planned_end_at = calculate_planned_end_at(
+                start, reservation.duration_type, reservation.duration_value
+            )
+
+
 def prepare_pickup_rental(
     reservation: Reservation, existing: Rental | None, pin: str, now: datetime,
-    starts_at: datetime, *, cell_id: UUID, waited: bool,
+    starts_at: datetime, *, cell_id: UUID, waited: bool, pickup_limit: datetime | None,
 ) -> Rental:
     rental = existing if existing is not None else Rental(
         user_id=reservation.user_id, reservation_id=reservation.id,
@@ -407,6 +469,8 @@ def prepare_pickup_rental(
     rental.pickup_expires_at = calculate_handover_pickup_expires_at(
         now, starts_at, waited=waited, booked_at=reservation.created_at
     )
+    if pickup_limit is not None:
+        rental.pickup_expires_at = min(rental.pickup_expires_at, pickup_limit)
     return rental
 
 

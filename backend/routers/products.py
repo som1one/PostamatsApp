@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.database import get_db
 from backend.models.city import City
-from backend.models.enums import LockerStatus, ReservationStatus
+from backend.models.enums import InventoryStatus, LockerStatus, ReservationStatus
 from backend.models.inventory_unit import InventoryUnit
 from backend.models.locker_location import LockerLocation
 from backend.models.product import Product
@@ -31,7 +31,9 @@ from backend.utils.products_utils import (
     public_media_url,
     serialize_product_list_item,
 )
-from backend.utils.reservation_handover import booking_occupied_until, find_unit_for_period, load_bookable_units
+from backend.utils.reservation_handover import (
+    booking_occupied_until, daily_pickup_limit, find_unit_for_period, load_bookable_units, pickup_day_end,
+)
 from backend.utils.reservation_utils import LOCAL_DAY_TZ
 from backend.utils.product_filters import (
     is_product_visible,
@@ -404,7 +406,10 @@ async def get_product_pricing(
         locker_id=locker_uuid,
     )
     units = await load_bookable_units(db, locker_id=locker_uuid, product_id=product_id)
+    pickup_before_midnight = False
     if startDate:
+        source_unit_id = reschedule_reservation.inventory_unit_id if reschedule_reservation else None
+        units.sort(key=lambda unit: (unit.id != source_unit_id, unit.status != InventoryStatus.AVAILABLE))
         now = datetime.now(timezone.utc)
         start = max(now, datetime.combine(start_date, time.min, tzinfo=LOCAL_DAY_TZ))
         available = await find_unit_for_period(
@@ -414,6 +419,12 @@ async def get_product_pricing(
         )
         if available is None:
             raise HTTPException(status_code=409, detail="PRODUCT_NOT_AVAILABLE")
+        if durationType.strip().lower() == "day":
+            limit = await daily_pickup_limit(
+                db, unit_id=available.id, start=start, days=durationValue, now=now,
+                exclude_reservation_id=reschedule_reservation.id if reschedule_reservation else None,
+            )
+            pickup_before_midnight = limit == pickup_day_end(start)
     elif not units and reschedule_reservation is None:
         raise HTTPException(status_code=409, detail="PRODUCT_NOT_AVAILABLE")
 
@@ -426,6 +437,7 @@ async def get_product_pricing(
             "durationType": durationType,
             "durationValue": durationValue,
             "startDate": start_date.isoformat(),
+            "pickupBeforeMidnight": pickup_before_midnight,
             "currency": currency,
             "baseAmount": base,
             "discountAmount": 0,
