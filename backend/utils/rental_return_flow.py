@@ -113,11 +113,11 @@ async def lock_return_cell_for_attempt(
     return cell
 
 
-async def _expired_return_cell_is_closed(locker: LockerLocation, cell: LockerCell) -> bool:
+async def _return_cell_is_closed(locker: LockerLocation, cell: LockerCell) -> bool:
     if not cell.supports_return or cell.status in (LockerCellStatus.FAULT, LockerCellStatus.DISABLED):
         raise ReturnRequestError("RETURN_CELL_NOT_OPERABLE")
     if settings.ESI_DEV_STUB:
-        return True
+        return cell.status != LockerCellStatus.OPENED
     if locker.external_provider != "esi" or not locker.external_locker_id or not cell.external_cell_id:
         raise ReturnRequestError("ESI_NOT_CONFIGURED")
     try:
@@ -143,19 +143,28 @@ async def start_rental_return(
     rental: Rental,
     return_locker_id: UUID,
     retry_expired: bool = False,
+    item_in_hand: bool = False,
 ) -> dict:
     if return_locker_id != rental.pickup_locker_id:
         raise ReturnRequestError("RETURN_LOCKER_MISMATCH")
     previous_attempt = None
-    if rental.status == RentalStatus.INCIDENT and retry_expired:
+    incident = rental.status == RentalStatus.INCIDENT
+    if incident:
+        if rental.actual_end_at or rental.completed_at:
+            raise ReturnRequestError("INVALID_RENTAL_STATUS")
         previous_attempt = await get_latest_return_request(db, rental.id)
-        if (
-            rental.cancel_reason != RETURN_TIMEOUT
-            or previous_attempt is None
-            or previous_attempt.status != ReturnRequestStatus.FAILED
-            or previous_attempt.failure_reason != RETURN_TIMEOUT
+        # Старые клиенты подтверждали только повтор после истечения неиспользованного кода.
+        if not item_in_hand and not (
+            retry_expired and rental.cancel_reason == RETURN_TIMEOUT
+            and previous_attempt and previous_attempt.failure_reason == RETURN_TIMEOUT
+        ):
+            raise ReturnRequestError("RETURN_REVIEW_REQUIRED")
+        if previous_attempt and (
+            previous_attempt.status != ReturnRequestStatus.FAILED
             or not return_matches_pickup(rental, previous_attempt)
         ):
+            raise ReturnRequestError("RETURN_REVIEW_REQUIRED")
+        if await get_active_return_request_for_rental(db, rental.id):
             raise ReturnRequestError("RETURN_REVIEW_REQUIRED")
     elif rental.status in (RentalStatus.ACTIVE, RentalStatus.OVERDUE, RentalStatus.RETURN_IN_PROGRESS):
         active_request = await get_active_return_request_for_rental(db, rental.id)
@@ -184,25 +193,23 @@ async def start_rental_return(
     if unit is None:
         raise ReturnRequestError("INVENTORY_NOT_FOUND")
 
+    if incident:
+        if unit.status not in (InventoryStatus.RENTED, InventoryStatus.RETURN_PENDING):
+            raise ReturnRequestError("RETURN_REVIEW_REQUIRED")
+        other_rental = await db.scalar(select(Rental.id).where(
+            Rental.inventory_unit_id == unit.id, Rental.id != rental.id,
+            Rental.status.not_in((RentalStatus.COMPLETED, RentalStatus.CANCELLED, RentalStatus.SCHEDULED)),
+        ).limit(1))
+        if other_rental:
+            raise ReturnRequestError("RETURN_REVIEW_REQUIRED")
+
     if previous_attempt is not None:
         cell = await lock_return_cell_for_attempt(db, previous_attempt, unit)
         if (
-            unit.status != InventoryStatus.RETURN_PENDING
-            or cell is None
-            or return_cell_was_opened(previous_attempt, cell)
+            cell is None
+            or (not incident and unit.status != InventoryStatus.RETURN_PENDING)
+            or (not item_in_hand and return_cell_was_opened(previous_attempt, cell))
         ):
-            raise ReturnRequestError("RETURN_REVIEW_REQUIRED")
-        if not await _expired_return_cell_is_closed(locker, cell):
-            now = datetime.now(timezone.utc)
-            cell.status = LockerCellStatus.OPENED
-            cell.last_opened_at = now
-            previous_attempt.opened_at = now
-            if previous_attempt.status == ReturnRequestStatus.FAILED:
-                previous_attempt.failure_reason = RETURN_NEEDS_REVIEW
-                rental.cancel_reason = RETURN_NEEDS_REVIEW
-            else:
-                await fail_return_request(db, request=previous_attempt, reason=RETURN_NEEDS_REVIEW)
-            await db.commit()
             raise ReturnRequestError("RETURN_REVIEW_REQUIRED")
     else:
         if rental.pickup_cell_id is None:
@@ -211,9 +218,23 @@ async def start_rental_return(
         if cell is None:
             raise ReturnRequestError("RETURN_CELL_NOT_AVAILABLE")
 
+    if (incident or previous_attempt) and not await _return_cell_is_closed(locker, cell):
+        now = datetime.now(timezone.utc)
+        cell.status = LockerCellStatus.OPENED
+        cell.last_opened_at = now
+        if previous_attempt:
+            previous_attempt.opened_at = previous_attempt.opened_at or now
+            if previous_attempt.status in ACTIVE_RETURN_REQUEST_STATUSES:
+                await fail_return_request(db, request=previous_attempt, reason=RETURN_NEEDS_REVIEW)
+            elif previous_attempt.failure_reason == RETURN_TIMEOUT:
+                previous_attempt.failure_reason = RETURN_NEEDS_REVIEW
+                rental.cancel_reason = RETURN_NEEDS_REVIEW
+        await db.commit()
+        raise ReturnRequestError("RETURN_DOOR_OPEN" if item_in_hand else "RETURN_REVIEW_REQUIRED")
+
     now = datetime.now(timezone.utc)
     return_pin = generate_pickup_pin()
-    if previous_attempt is not None:
+    if incident or previous_attempt is not None:
         old_pins = set((await db.scalars(
             select(ReturnRequest.pin).where(ReturnRequest.rental_id == rental.id),
         )).all())
@@ -256,6 +277,7 @@ async def start_rental_return(
         raise ReturnRequestError("RETURN_PIN_SYNC_FAILED") from exc
 
     prev = rental.status
+    incident_reason = rental.cancel_reason
     if previous_attempt is not None and previous_attempt.status in ACTIVE_RETURN_REQUEST_STATUSES:
         previous_attempt.status = ReturnRequestStatus.FAILED
         previous_attempt.failure_reason = RETURN_TIMEOUT
@@ -292,6 +314,8 @@ async def start_rental_return(
                     {"previousReturnRequestId": str(previous_attempt.id)}
                     if previous_attempt is not None else {}
                 ),
+                **({"incidentReason": incident_reason} if incident else {}),
+                **({"itemInHand": True} if item_in_hand else {}),
                 "expiresAt": deadline.isoformat(),
             },
         )

@@ -15,6 +15,7 @@ class RentalReturnRequestPayload(BaseModel):
     """Возврат в постамат выдачи. Переданный lockerId должен совпадать с ним."""
 
     lockerId: UUID | None = Field(default=None, description="Постамат для возврата")
+    itemInHand: bool = Field(default=False, strict=True, description="Клиент подтвердил, что товар у него, ячейка пуста")
     retryExpired: bool = Field(default=False, description="Срок кода вышел, товар ещё у клиента")
 
 

@@ -40,7 +40,6 @@ from backend.utils.esi_client import (
 from backend.utils.inventory_tracking import add_inventory_movement
 from backend.utils.return_requests import (
     ACTIVE_RETURN_REQUEST_STATUSES,
-    RETURN_INCIDENT_REASONS,
     complete_return_request,
     get_latest_return_request,
     return_matches_pickup,
@@ -184,6 +183,7 @@ def _build_verification_notification(
 _RETURN_REQUEST_ERRORS: dict[str, tuple[int, str]] = {
     "INVALID_RENTAL_STATUS": (409, "INVALID_RENTAL_STATUS"),
     "RETURN_ALREADY_IN_PROGRESS": (409, "RETURN_ALREADY_IN_PROGRESS"),
+    "RETURN_DOOR_OPEN": (409, "RETURN_DOOR_OPEN"),
     "RETURN_PIN_EXPIRED": (409, "RETURN_PIN_EXPIRED"),
     "RETURN_REVIEW_REQUIRED": (409, "RETURN_REVIEW_REQUIRED"),
     "LOCKER_NOT_FOUND": (404, "LOCKER_NOT_FOUND"),
@@ -743,7 +743,8 @@ async def list_my_rentals(
             raise HTTPException(status_code=400, detail="INVALID_STATUS_FILTER")
         return_incident = and_(
             Rental.status == RentalStatus.INCIDENT,
-            func.coalesce(Rental.cancel_reason, "").in_(RETURN_INCIDENT_REASONS),
+            Rental.actual_end_at.is_(None),
+            Rental.completed_at.is_(None),
         )
         status_filter = Rental.status.in_(group)
         if status == "active":
@@ -851,6 +852,7 @@ async def request_rental_return(
     try:
         result = await start_rental_return(
             db, rental=rental, return_locker_id=return_locker_id, retry_expired=payload.retryExpired,
+            item_in_hand=payload.itemInHand,
         )
     except ReturnRequestError as exc:
         mapped = _RETURN_REQUEST_ERRORS.get(

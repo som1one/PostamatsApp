@@ -255,13 +255,13 @@ class ReturnRequestWritesPinTests(ReturnPinTestBase):
             "Authorization": f"Bearer {create_access_token(self.user_id, self.session_id)}"
         }
 
-    async def _request_return(self, *, retry_expired: bool = False) -> httpx.Response:
+    async def _request_return(self, *, retry_expired: bool = False, item_in_hand: bool = False) -> httpx.Response:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             return await client.post(
                 f"/me/rentals/{self.rental_id}/return-request",
                 headers=self.auth_headers,
-                json={"retryExpired": True} if retry_expired else {},
+                json={"retryExpired": retry_expired, "itemInHand": item_in_hand},
             )
 
     async def test_expired_code_is_replaced_once_in_the_same_cell(self):
@@ -323,6 +323,82 @@ class ReturnRequestWritesPinTests(ReturnPinTestBase):
             self.assertEqual(len(_set_cell_calls(esi_post)), 1)
         self.assertEqual((await self._reload_rental()).cancel_reason, "return_needs_review")
         self.assertEqual(_opened_cell_paths(esi_post), [])
+
+    async def test_incident_retry_after_opening_requires_confirmation_and_closed_door(self):
+        snapshot = {"cells": {EXTERNAL_CELL_ID: {"state": "assigned", "open": True}}}
+        with patch("backend.utils.esi_client._esi_post", return_value={}) as esi_post, patch(
+            "backend.utils.esi_client.is_machine_online", return_value=True,
+        ), patch("backend.utils.rental_return_flow.fetch_machine_snapshot", return_value=snapshot):
+            first = (await self._request_return()).json()["data"]["return"]
+            async with TestSessionLocal() as db:
+                attempt = await db.get(ReturnRequest, UUID(first["id"]))
+                attempt.opened_at = datetime.now(timezone.utc)
+                await fail_return_request(db, request=attempt, reason="return_timeout")
+                await db.commit()
+            self.assertEqual((await self._reload_rental()).cancel_reason, "return_needs_review")
+            blocked = await self._request_return(retry_expired=True, item_in_hand=True)
+            self.assertEqual(blocked.status_code, 409)
+            self.assertIn("RETURN_DOOR_OPEN", blocked.text)
+            snapshot["cells"][EXTERNAL_CELL_ID]["open"] = False
+            self.assertEqual((await self._request_return(retry_expired=True)).status_code, 409)
+            retry = await self._request_return(retry_expired=True, item_in_hand=True)
+            self.assertEqual(retry.status_code, 200, retry.text)
+            second = retry.json()["data"]["return"]
+            self.assertEqual(first["cellId"], second["cellId"])
+            self.assertNotEqual(first["pin"], second["pin"])
+            duplicate = await self._request_return(retry_expired=True, item_in_hand=True)
+            self.assertEqual(duplicate.json()["data"]["return"], second)
+            self.assertEqual(len(_set_cell_calls(esi_post)), 2)
+            self.assertEqual(_opened_cell_paths(esi_post), [])
+            rental = await self._reload_rental()
+            self.assertEqual(rental.status, RentalStatus.RETURN_IN_PROGRESS)
+            self.assertIsNone(rental.cancel_reason)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                done = await client.post(
+                    f"/me/rentals/{self.rental_id}/confirm-return", headers=self.auth_headers,
+                    json={"returnRequestId": second["id"]},
+                )
+            self.assertEqual(done.status_code, 200, done.text)
+            self.assertEqual((await self._reload_rental()).status, RentalStatus.COMPLETED)
+
+    async def test_incident_without_previous_attempt_is_active_and_can_be_returned(self):
+        async with TestSessionLocal() as db:
+            rental = await db.get(Rental, self.rental_id)
+            rental.status = RentalStatus.INCIDENT
+            rental.cancel_reason = "legacy_incident"
+            rental.planned_end_at = datetime.now(timezone.utc) - timedelta(days=1)
+            await db.commit()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            for status, total in (("active", 1), ("cancelled", 0)):
+                page = await client.get(f"/me/rentals?status={status}", headers=self.auth_headers)
+                self.assertEqual(page.status_code, 200, page.text)
+                self.assertEqual(page.json()["meta"]["total"], total)
+        snapshot = {"cells": {EXTERNAL_CELL_ID: {"state": "vacant", "open": False}}}
+        with patch("backend.utils.rental_return_flow.fetch_machine_snapshot", return_value=snapshot), patch(
+            "backend.utils.rental_return_flow.reserve_cell_with_pin",
+        ) as reserve:
+            self.assertEqual((await self._request_return()).status_code, 409)
+            retry = await self._request_return(item_in_hand=True)
+            self.assertEqual(retry.status_code, 200, retry.text)
+            self.assertEqual(retry.json()["data"]["return"]["cellId"], str(self.cell_id))
+            reserve.assert_awaited_once()
+
+    async def test_incident_does_not_overwrite_foreign_item_or_finished_rental(self):
+        async with TestSessionLocal() as db:
+            rental = await db.get(Rental, self.rental_id)
+            rental.status = RentalStatus.INCIDENT
+            db.add(InventoryUnit(product_id=self.product_id, locker_cell_id=self.cell_id, status=InventoryStatus.AVAILABLE))
+            await db.commit()
+        with patch("backend.utils.rental_return_flow.reserve_cell_with_pin") as reserve:
+            response = await self._request_return(item_in_hand=True)
+            self.assertIn("RETURN_CELL_NOT_AVAILABLE", response.text)
+            async with TestSessionLocal() as db:
+                rental = await db.get(Rental, self.rental_id)
+                rental.actual_end_at = datetime.now(timezone.utc)
+                await db.commit()
+            response = await self._request_return(item_in_hand=True)
+            self.assertIn("INVALID_RENTAL_STATUS", response.text)
+            reserve.assert_not_awaited()
 
     async def test_pin_is_written_to_locker_and_cell_is_not_opened(self):
         esi_post = AsyncMock(return_value={})

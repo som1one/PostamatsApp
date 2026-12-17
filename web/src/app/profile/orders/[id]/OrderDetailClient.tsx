@@ -53,7 +53,7 @@ import type {
 import { buildRescheduleProductHref } from "@/shared/checkout/reschedule";
 import { formatCountRu, formatDateTime, formatMoney } from "@/shared/format";
 import { resolvePublicAssetUrl } from "@/shared/media";
-import { isRentalFinished } from "@/shared/rentalStatus";
+import { canStartRentalReturn, isRentalFinished } from "@/shared/rentalStatus";
 import { ReturnFlow } from "./ReturnFlow";
 import {
   applyConfirmReturnResult,
@@ -511,7 +511,7 @@ function OrderDetailContent({ id }: { id: string }) {
   }
 
   async function handleReturn(rentalId: string, retryExpired = false) {
-    if (retryExpired && !window.confirm("Товар ещё у вас и вы не клали его в ячейку?")) {
+    if (retryExpired && !window.confirm("Товар у вас, а ячейка пуста и закрыта? После подтверждения старый код перестанет действовать.")) {
       return;
     }
     setBusy(true);
@@ -543,14 +543,17 @@ function OrderDetailContent({ id }: { id: string }) {
       // степпер возврата, а дверцу закрывать можно только после фото.
       await load({ silent: true });
     } catch (err) {
-      if (err instanceof ApiError && err.code === "RETURN_REVIEW_REQUIRED") {
-        setError("Сначала нужно проверить ячейку. Если товар уже внутри, дождитесь подтверждения возврата.");
+      if (err instanceof ApiError && err.code === "RETURN_DOOR_OPEN") {
+        setError("Закройте пустую ячейку и попробуйте снова. Если товар уже внутри, обратитесь в поддержку.");
+        await load({ silent: true });
+      } else if (err instanceof ApiError && err.code === "RETURN_REVIEW_REQUIRED") {
+        setError("Не удалось подтвердить, что ячейка свободна. Напишите в поддержку для ручного возврата.");
         await load({ silent: true });
       } else if (err instanceof ApiError && err.code === "RETURN_PIN_EXPIRED") {
         setNowMs(Date.now());
         setError("Срок кода истёк. Если товар ещё у вас, получите новый код в заказе.");
       } else if (err instanceof ApiError && err.code === "LOCKER_OFFLINE") {
-        setError("Постамат сейчас офлайн. Попробуйте позже.");
+        setError("Постамат сейчас офлайн. Повторите позже или договоритесь с поддержкой о ручном возврате.");
       } else if (err instanceof ApiError && ["RETURN_CELL_NOT_AVAILABLE", "RETURN_CELL_NOT_OPERABLE"].includes(err.code || "")) {
         setError("Ячейка выдачи сейчас недоступна для возврата. Обратитесь в поддержку.");
       } else if (err instanceof ApiError && err.code === "RETURN_PICKUP_CELL_UNKNOWN") {
@@ -864,14 +867,12 @@ function OrderDetailContent({ id }: { id: string }) {
     ? resolvePublicAssetUrl(order.detail?.product?.coverUrl || order.data.product.coverUrl)
     : resolvePublicAssetUrl(order.data.product.coverUrl);
   const status = order.data.status;
+  const incidentReturn = !isReservation && status === "incident" && canStartRentalReturn(order.data);
   const expiredReturn = !isReservation && (
     (status === "return_in_progress" && isPast(order.data.returnRequest?.expiresAt, nowMs))
-    || (status === "incident" && order.data.cancelReason === "return_timeout")
+    || (incidentReturn && order.data.cancelReason === "return_timeout")
   );
-  const returnUnderReview = !isReservation && (
-    (status === "incident" && order.data.cancelReason === "return_needs_review") ||
-    (status === "return_in_progress" && order.detail && !order.detail.returnRequest)
-  );
+  const returnUnderReview = !isReservation && status === "return_in_progress" && order.detail && !order.detail.returnRequest;
 
   return (
     <>
@@ -892,22 +893,22 @@ function OrderDetailContent({ id }: { id: string }) {
       <div className="order-detail-layout">
         {/* Main info panel */}
         <Surface className="detail-panel order-detail-card">
-          {expiredReturn || returnUnderReview ? (
+          {incidentReturn || expiredReturn || returnUnderReview ? (
             <section className="rental-deadline rental-deadline-warn">
               <Clock3 size={18} aria-hidden="true" />
               <div>
-                <strong>{expiredReturn ? "Срок кода возврата истёк" : "Проверяем возврат"}</strong>
-                <p>{expiredReturn
-                  ? "Если товар ещё у вас, получите новый код. Если он уже в ячейке, дождитесь подтверждения."
-                  : "Возврат ещё не подтверждён. Статус обновится после проверки ячейки."}</p>
-                {expiredReturn ? (
+                <strong>{expiredReturn ? "Срок кода возврата истёк" : "Возврат не подтверждён"}</strong>
+                <p>{incidentReturn || expiredReturn
+                  ? "Если товар у вас, получите новый код у постамата. Если уже положили товар в ячейку, напишите в поддержку для подтверждения возврата."
+                  : "Статус обновится после проверки ячейки."}</p>
+                {incidentReturn || expiredReturn ? (
                   <button
                     className="button button-secondary"
                     type="button"
                     disabled={busy}
                     onClick={() => handleReturn(order.data.id, true)}
                   >
-                    Получить новый код
+                    {incidentReturn ? "Оформить возврат" : "Получить новый код"}
                   </button>
                 ) : null}
               </div>
@@ -1043,7 +1044,7 @@ function OrderDetailContent({ id }: { id: string }) {
                     <strong>{order.detail.pickupCell.label}</strong>
                   </div>
                 ) : null}
-                {order.detail?.startsAt && ["active", "overdue", "return_in_progress", "completed", "cancelled"].includes(order.data.status) ? (
+                {order.detail?.startsAt && ["active", "overdue", "incident", "return_in_progress", "completed", "cancelled"].includes(order.data.status) ? (
                   <div className="meta-line">
                     <span>Начало аренды</span>
                     <strong>{formatDateTime(order.detail.startsAt)}</strong>
@@ -1059,7 +1060,7 @@ function OrderDetailContent({ id }: { id: string }) {
                 )}
                 <div className="meta-line">
                   <span>Плановое окончание</span>
-                  <strong>{["active", "overdue", "return_in_progress", "completed"].includes(order.data.status)
+                  <strong>{["active", "overdue", "incident", "return_in_progress", "completed"].includes(order.data.status)
                     ? formatDateTime(order.data.plannedEndAt)
                     : order.data.plannedEndAt
                       ? new Intl.DateTimeFormat("ru-RU", { day: "2-digit", month: "2-digit", year: "numeric" }).format(new Date(order.data.plannedEndAt))

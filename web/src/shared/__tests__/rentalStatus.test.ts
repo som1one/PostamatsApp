@@ -1,5 +1,16 @@
 import { describe, it, expect } from "vitest";
-import { isRentalFinished, isTerminalRentalStatus } from "../rentalStatus";
+import { canStartRentalReturn, isRentalFinished, isTerminalRentalStatus } from "../rentalStatus";
+
+describe("canStartRentalReturn", () => {
+  it.each(["active", "overdue", "incident"])("allows unfinished %s orders only", (status) => {
+    expect(canStartRentalReturn({ status, actualEndAt: null })).toBe(true);
+    expect(canStartRentalReturn({ status, actualEndAt: "2026-12-17T18:00:00Z" })).toBe(false);
+  });
+
+  it.each(["completed", "cancelled", "pickup_ready", "return_in_progress"])("excludes %s", (status) => {
+    expect(canStartRentalReturn({ status, actualEndAt: null })).toBe(false);
+  });
+});
 
 // Validates: design.md "Unit Tests → isTerminalRentalStatus" 9-row table.
 describe("isTerminalRentalStatus", () => {

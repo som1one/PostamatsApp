@@ -34,6 +34,7 @@ from backend.schemas.admin_panel_schemas import AdminManualRentalReturnPayload
 from backend.utils.admin_audit import record_admin_audit
 from backend.utils.admin_scope import ensure_locker_in_scope, ensure_rental_in_scope, franchise_city_ids
 from backend.utils.bonus_ledger import accrue_rental_bonus
+from backend.utils.inventory_tracking import add_inventory_movement
 from backend.utils.lockers_utils import price_plan_to_minor_units
 from backend.utils.payment_flow import release_reservation_payment
 from backend.utils.rental_cancellation import (
@@ -757,6 +758,45 @@ async def cancel_rental(
     return response
 
 
+async def _prepare_incident_without_placement(
+    db: AsyncSession, rental: Rental, cities: list[UUID] | None, *, in_person: bool,
+) -> tuple[InventoryUnit, bool]:
+    """Товар у клиента или принят оператором. Ячейку другой аренды не трогаем."""
+    if rental.status != RentalStatus.INCIDENT:
+        raise HTTPException(409, "Статус аренды изменился. Обновите карточку.")
+    unit = await db.get(InventoryUnit, rental.inventory_unit_id, with_for_update=True)
+    if unit is None or unit.status not in _MANUAL_RETURN_UNIT_STATUSES:
+        raise HTTPException(409, "Проверьте текущий статус товара.")
+    await _require_no_other_open_rental(db, rental)
+    if await get_active_return_request_for_rental(db, rental.id) is not None:
+        raise HTTPException(409, "У аренды ещё есть незавершённая заявка на возврат.")
+
+    attempt = await get_latest_return_request(db, rental.id)
+    if unit.locker_cell_id and unit.locker_cell_id not in (
+        rental.pickup_cell_id, attempt.cell_id if attempt else None,
+    ):
+        raise HTTPException(409, "Товар уже размещён в другой ячейке.")
+    if attempt is None:
+        return unit, False
+    if attempt.status != ReturnRequestStatus.FAILED:
+        raise HTTPException(409, "Проверьте последнюю заявку на возврат.")
+    cell = await lock_return_cell_for_attempt(db, attempt, unit)
+    if cell is None:
+        return unit, False
+    await ensure_locker_in_scope(db, cities, cell.locker_id)
+    if cell.status in (LockerCellStatus.FAULT, LockerCellStatus.DISABLED):
+        return unit, True
+    try:
+        await sync_cell_state(db, locker_id=cell.locker_id, cell_id=cell.id, state="vacant", pin=None)
+    except EsiOpenError as exc:
+        if in_person:
+            # Товар уже у оператора. Не объявляем ячейку свободной без ответа постамата.
+            return unit, True
+        raise HTTPException(502, "Постамат не сбросил код возврата. Повторите позже.") from exc
+    cell.status = LockerCellStatus.VACANT
+    return unit, False
+
+
 @router.post("/{rental_id}/restore")
 async def restore_rental(
     rental_id: str,
@@ -768,40 +808,9 @@ async def restore_rental(
     rental = await db.get(Rental, rid, with_for_update=True)
     if rental is None:
         raise HTTPException(status_code=404, detail="RENTAL_NOT_FOUND")
-    await ensure_rental_in_scope(db, franchise_city_ids(admin), rental)
-    if rental.status != RentalStatus.INCIDENT:
-        raise HTTPException(status_code=409, detail="В аренду можно вернуть только инцидент.")
-
-    unit = await db.get(InventoryUnit, rental.inventory_unit_id, with_for_update=True)
-    if unit is None or unit.status not in (InventoryStatus.RETURN_PENDING, InventoryStatus.RENTED):
-        raise HTTPException(status_code=409, detail="Текущий статус товара не позволяет восстановить аренду.")
-
-    other_rental = await db.scalar(
-        select(Rental.id)
-        .where(
-            Rental.inventory_unit_id == unit.id,
-            Rental.id != rid,
-            Rental.status.not_in((RentalStatus.COMPLETED, RentalStatus.CANCELLED, RentalStatus.SCHEDULED)),
-        )
-        .limit(1)
-    )
-    if other_rental is not None:
-        raise HTTPException(status_code=409, detail="У товара уже есть другая незавершённая аренда.")
-    if await get_active_return_request_for_rental(db, rid) is not None:
-        raise HTTPException(status_code=409, detail="У аренды ещё есть незавершённая заявка на возврат.")
-
-    old_attempt = await get_latest_return_request(db, rid)
-    if old_attempt is not None and old_attempt.status == ReturnRequestStatus.FAILED:
-        old_cell = await lock_return_cell_for_attempt(db, old_attempt, unit)
-        if old_cell is not None and old_cell.status not in (LockerCellStatus.FAULT, LockerCellStatus.DISABLED):
-            await ensure_locker_in_scope(db, franchise_city_ids(admin), old_cell.locker_id)
-            try:
-                await sync_cell_state(
-                    db, locker_id=old_cell.locker_id, cell_id=old_cell.id, state="vacant", pin=None,
-                )
-            except EsiOpenError as exc:
-                raise HTTPException(status_code=502, detail="Постамат не сбросил код возврата. Повторите позже.") from exc
-            old_cell.status = LockerCellStatus.VACANT
+    cities = franchise_city_ids(admin)
+    await ensure_rental_in_scope(db, cities, rental)
+    unit, check_cell = await _prepare_incident_without_placement(db, rental, cities, in_person=False)
 
     incident_reason = rental.cancel_reason
     if ensure_utc(rental.planned_end_at) <= datetime.now(timezone.utc):
@@ -821,6 +830,7 @@ async def restore_rental(
         "fromStatus": RentalStatus.INCIDENT.value,
         "toStatus": rental.status.value,
         "incidentReason": incident_reason,
+        "checkCell": check_cell,
     }
     db.add(
         RentalEvent(
@@ -847,7 +857,7 @@ async def restore_rental(
         await db.rollback()
         raise HTTPException(status_code=500, detail="RENTAL_RESTORE_FAILED") from exc
 
-    return {"data": {"rental": {"id": str(rid), "status": payload["toStatus"]}}}
+    return {"data": {"rental": {"id": str(rid), "status": payload["toStatus"], "checkCell": check_cell}}}
 
 
 @router.post("/{rental_id}/confirm-returned/{return_request_id}")
@@ -856,6 +866,7 @@ async def confirm_rental_returned(
     return_request_id: UUID,
     request: Request,
     db: AsyncSession = Depends(get_db),
+    incident_only: bool = False,
 ):
     admin, _ = await get_current_admin(request, db)
     rid = _parse_rental_id(rental_id)
@@ -864,6 +875,8 @@ async def confirm_rental_returned(
         raise HTTPException(status_code=404, detail="RENTAL_NOT_FOUND")
     cities = franchise_city_ids(admin)
     await ensure_rental_in_scope(db, cities, rental)
+    if incident_only and rental.status != RentalStatus.INCIDENT:
+        raise HTTPException(409, "Статус аренды изменился. Обновите карточку.")
     attempt = await get_latest_return_request(db, rid)
     if attempt is None or attempt.id != return_request_id:
         raise HTTPException(status_code=409, detail="Заявка на возврат изменилась. Обновите карточку аренды.")
@@ -915,6 +928,7 @@ async def accept_manual_rental_return(
     payload: AdminManualRentalReturnPayload,
     request: Request,
     db: AsyncSession = Depends(get_db),
+    incident_only: bool = False,
 ):
     admin, _ = await get_current_admin(request, db)
     rid = _parse_rental_id(rental_id)
@@ -923,6 +937,8 @@ async def accept_manual_rental_return(
         raise HTTPException(status_code=404, detail="RENTAL_NOT_FOUND")
     cities = franchise_city_ids(admin)
     await ensure_rental_in_scope(db, cities, rental)
+    if incident_only and rental.status != RentalStatus.INCIDENT:
+        raise HTTPException(409, "Статус аренды изменился. Обновите карточку.")
     if rental.status not in _MANUAL_PLACEMENT_STATUSES:
         raise HTTPException(status_code=409, detail="Эту аренду уже нельзя подтвердить вручную.")
     if await _current_return_attempt(db, rental) is not None:
@@ -971,6 +987,52 @@ async def accept_manual_rental_return(
     )
     await db.commit()
     return {"data": {"rental": {"id": str(rid), "status": rental.status.value}}}
+
+
+@router.post("/{rental_id}/return-in-person")
+async def accept_incident_in_person(
+    rental_id: str, request: Request, db: AsyncSession = Depends(get_db),
+):
+    admin, _ = await get_current_admin(request, db)
+    rid = _parse_rental_id(rental_id)
+    rental = await db.get(Rental, rid, with_for_update=True)
+    if rental is None:
+        raise HTTPException(404, "RENTAL_NOT_FOUND")
+    cities = franchise_city_ids(admin)
+    await ensure_rental_in_scope(db, cities, rental)
+    unit, check_cell = await _prepare_incident_without_placement(db, rental, cities, in_person=True)
+    payload = {
+        "incidentReason": rental.cancel_reason,
+        "inventoryUnitId": str(unit.id),
+        "checkCell": check_cell,
+    }
+    old_cell = await db.get(LockerCell, unit.locker_cell_id) if unit.locker_cell_id else None
+    add_inventory_movement(
+        db, unit=unit, from_status=unit.status, to_status=InventoryStatus.AVAILABLE,
+        from_cell_id=unit.locker_cell_id, from_locker_id=old_cell.locker_id if old_cell else None,
+        to_cell_id=None, to_locker_id=None, reason="admin_return_in_person",
+        performed_by_admin_id=admin.id,
+    )
+    now = datetime.now(timezone.utc)
+    # Без ячейки товар доступен оператору для размещения, но не для бронирования.
+    unit.locker_cell_id = None
+    unit.status = InventoryStatus.AVAILABLE
+    unit.last_check_at = now
+    rental.status = RentalStatus.COMPLETED
+    rental.actual_end_at = rental.completed_at = now
+    rental.return_locker_id = None
+    rental.cancel_reason = None
+    db.add(RentalEvent(
+        rental_id=rid, event_type="admin_return_in_person", source=RentalEventSource.ADMIN,
+        from_status=RentalStatus.INCIDENT, to_status=RentalStatus.COMPLETED, payload_json=payload,
+    ))
+    await accrue_rental_bonus(db, rental=rental)
+    record_admin_audit(
+        db, admin_account_id=admin.id, action="rental.return_in_person", request=request,
+        resource_type="rental", resource_id=rid, payload=payload,
+    )
+    await db.commit()
+    return {"data": {"rental": {"id": str(rid), "status": "completed", "checkCell": check_cell}}}
 
 
 @router.post("/{rental_id}/force-complete")

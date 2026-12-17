@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
+import { canStartRentalReturn } from "@/shared/rentalStatus";
 import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
@@ -386,7 +387,7 @@ function RentalsContent() {
                   const deadlineMeta = getRentalDeadlineMeta(rental, nowMs);
                   const busy = busyIds[rental.id] ?? false;
                   const itemErr = cardError[rental.id] ?? "";
-                  const canReturn = ["active", "overdue"].includes(rental.status);
+                  const canReturn = canStartRentalReturn(rental);
                   const canConfirmReturn = rental.status === "return_in_progress";
 
                   return (
@@ -456,18 +457,20 @@ function RentalsContent() {
                             {/* Продление живёт на странице заказа (?extend=1
                                 сразу открывает диалог). Ячейку постамата оно
                                 не открывает — вещь остаётся у клиента. */}
-                            <button
-                              className="button button-primary button-sm"
-                              type="button"
-                              disabled={busy}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                router.push(`/profile/orders/${rental.id}?extend=1`);
-                              }}
-                            >
-                              <CalendarPlus size={15} />
-                              Продлить
-                            </button>
+                            {rental.status !== "incident" ? (
+                              <button
+                                className="button button-primary button-sm"
+                                type="button"
+                                disabled={busy}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  router.push(`/profile/orders/${rental.id}?extend=1`);
+                                }}
+                              >
+                                <CalendarPlus size={15} />
+                                Продлить
+                              </button>
+                            ) : null}
                             <button
                               className="button button-secondary button-sm"
                               type="button"

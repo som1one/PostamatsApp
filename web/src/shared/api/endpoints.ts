@@ -504,7 +504,7 @@ export async function cancelReservation(reservationId: string) {
 export async function requestRentalReturn(rentalId: string, lockerId?: string, retryExpired = false) {
   return requestWithAuth<{ return: ActiveReturnRequest }>(`/me/rentals/${rentalId}/return-request`, {
     method: "POST",
-    body: { lockerId, ...(retryExpired ? { retryExpired } : {}) },
+    body: { lockerId, ...(retryExpired ? { retryExpired, itemInHand: true } : {}) },
   });
 }
 

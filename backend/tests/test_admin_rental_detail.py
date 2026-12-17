@@ -412,6 +412,40 @@ class AdminRentalDetailTests(unittest.IsolatedAsyncioTestCase):
             rental = await db.get(Rental, self.rental_id)
             self.assertEqual(rental.overdue_started_at.replace(tzinfo=timezone.utc), planned_end_at)
 
+    async def test_operator_can_take_an_incident_return_offline_without_publishing_a_cell(self):
+        attempt_id = await self._time_out_return(self.now + timedelta(hours=2))
+        url = f"/api/admin/rentals/{self.rental_id}/return-in-person"
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            with patch.object(admin_rentals_router, "sync_cell_state", side_effect=admin_rentals_router.EsiOpenError("ESI_HTTP_ERROR")):
+                result = await client.post(url)
+                self.assertEqual(result.status_code, 200, result.text)
+                self.assertTrue(result.json()["data"]["rental"]["checkCell"])
+                self.assertEqual((await client.post(url)).status_code, 409)
+        async with SessionLocal() as db:
+            rental = await db.get(Rental, self.rental_id)
+            self.assertEqual(rental.status, RentalStatus.COMPLETED)
+            self.assertIsNotNone(rental.actual_end_at)
+            self.assertIsNone(rental.cancel_reason)
+            self.assertIsNone(rental.return_locker_id)
+            unit = await db.get(InventoryUnit, self.unit_id)
+            self.assertEqual(unit.status, InventoryStatus.AVAILABLE)
+            self.assertIsNone(unit.locker_cell_id)
+            self.assertEqual((await db.get(LockerCell, self.cell_id)).status, LockerCellStatus.RESERVED)
+            self.assertEqual((await db.get(ReturnRequest, attempt_id)).status, ReturnRequestStatus.FAILED)
+            audit = (await db.scalars(select(AdminAuditEvent).where(AdminAuditEvent.resource_id == rental.id))).one()
+            self.assertEqual(audit.action, "rental.return_in_person")
+            self.assertTrue(audit.payload_json["checkCell"])
+
+    async def test_stale_incident_actions_cannot_complete_restored_rental(self):
+        await self._time_out_return(self.now + timedelta(hours=2))
+        url = f"/api/admin/rentals/{self.rental_id}"
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            self.assertEqual((await client.post(f"{url}/restore")).status_code, 200)
+            result = await client.post(f"{url}/manual-return?incident_only=true", json={"cellId": str(self.cell_id)})
+            self.assertEqual(result.status_code, 409)
+            self.assertEqual((await client.post(f"{url}/return-in-person")).status_code, 409)
+            self.assertEqual((await self._detail())["rental"]["status"], "active")
+
     async def test_confirm_returned_places_the_unit_back_in_the_return_cell(self):
         attempt_id = await self._time_out_return(self.now + timedelta(hours=2))
         async with SessionLocal() as db:
@@ -440,7 +474,7 @@ class AdminRentalDetailTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(settings, "ESI_DEV_STUB", False), patch(
                 "backend.utils.esi_client.is_machine_online", return_value=True,
             ), patch("backend.utils.esi_client._esi_post", return_value={}) as esi_post:
-                response = await client.post(f"{url}/{attempt_id}")
+                response = await client.post(f"{url}/{attempt_id}?incident_only=true")
                 self.assertEqual(response.status_code, 200, response.text)
                 duplicate = await client.post(f"{url}/{attempt_id}")
                 self.assertEqual(duplicate.status_code, 409, duplicate.text)

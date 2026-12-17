@@ -3343,7 +3343,28 @@ function renderRentalDetailModal() {
     )
     .join("");
 
-  const operatorBlock = term
+  const operatorBlock = r.status === "incident"
+    ? `
+    <div class="detail-block">
+      <h4 class="detail-block-title">Инцидент</h4>
+      <p class="muted-inline">Если товар у клиента, верните заказ в аренду. Срок останется прежним.</p>
+      <div class="user-detail-action-row">
+        <button type="button" class="ghost-button" data-rental-detail-restore>Вернуть в аренду</button>
+      </div>
+      <div class="user-detail-action-row">
+        <label class="field">
+          <span>Где приняли товар</span>
+          <select data-incident-destination>
+            ${canAcceptReturn ? `<option value="cell">В ячейке №${escapeHtml(pickupCell.label)}</option>` : ""}
+            <option value="in-person">Лично, вне постамата</option>
+          </select>
+        </label>
+        <button type="button" class="primary-button" data-rental-detail-confirm-returned="${escapeHtml(pickupCell?.id || "")}">Завершить аренду</button>
+      </div>
+      ${canAcceptReturn ? "" : `<p class="muted-inline">Возврат в ячейку недоступен. Завершайте аренду только после личного приёма товара.</p>`}
+    </div>
+  `
+    : term
     ? ""
     : `
     <div class="detail-block">
@@ -3358,7 +3379,6 @@ function renderRentalDetailModal() {
       <div class="user-detail-action-row">
         ${canDeferPickup ? `<button type="button" class="ghost-button" data-rental-detail-defer>Отложить выдачу до начала брони</button>` : ""}
         ${canTakeBack ? `<button type="button" class="ghost-button" data-rental-detail-cancel>Снять аренду</button>` : ""}
-        ${r.status === "incident" ? `<button type="button" class="ghost-button" data-rental-detail-restore>Товар у клиента</button>` : ""}
         ${manualReturn ? "" : `<button type="button" class="table-danger-button" data-rental-detail-force-complete>Форс-мажор: завершить</button>`}
       </div>
       ${manualReturn ? `
@@ -3451,6 +3471,7 @@ function renderRentalDetailModal() {
           ${tl.cancelReason ? `<li><span>Причина снятия</span><strong>${escapeHtml(tl.cancelReason)}</strong></li>` : ""}
         </ul>
       </div>
+      ${r.status === "incident" ? operatorBlock : ""}
       ${renderRentalReturnPhotosBlock(d)}
       <div class="detail-block">
         <h4 class="detail-block-title">Пользователь</h4>
@@ -3489,7 +3510,7 @@ function renderRentalDetailModal() {
         </ul>
       </div>
     </div>
-    ${operatorBlock}
+    ${r.status === "incident" ? "" : operatorBlock}
     ${deleteBlock}
     <div class="detail-block">
       <h4 class="detail-block-title">Платежи</h4>
@@ -3707,24 +3728,42 @@ async function handleRentalDetailClick(event) {
       ) {
         return;
       }
-      await authorizedRequest(`/api/admin/rentals/${safeId}/restore`, { method: "POST" });
-      showToast("success", "Аренда восстановлена.");
+      const result = await authorizedRequest(`/api/admin/rentals/${safeId}/restore`, { method: "POST" });
+      const restored = result.data.rental;
+      showToast("success", restored.status === "overdue" ? "Аренда восстановлена. Срок уже истёк." : "Аренда восстановлена.");
+      if (restored.checkCell) window.alert("Проверьте ячейку. Постамат не подтвердил сброс кода.");
       await reloadRentalsContext();
+      if (state.inventory.selectedLockerId) await loadInventoryCells();
     } else if (btn.hasAttribute("data-rental-detail-confirm-returned")) {
-      const attempt = state.rentalDetail?.manualReturn;
-      if (attempt?.requestId) {
+      const detail = state.rentalDetail;
+      const incident = detail.rental.status === "incident";
+      const destination = rentalDetailBody.querySelector("[data-incident-destination]")?.value;
+      if (incident && !destination) return;
+      const inPerson = incident && destination === "in-person";
+      const attempt = detail.manualReturn;
+      const guard = incident ? "?incident_only=true" : "";
+      if (incident && !window.confirm(inPerson
+        ? "Товар проверен и принят лично, ячейка пуста? Аренда завершится. Для новой выдачи разместите товар в постамате."
+        : `Товар проверен и лежит в закрытой ячейке №${detail.rental.pickupCell.label} постамата «${detail.rental.pickupLocker?.name || "выдачи"}»? Аренда завершится, товар станет доступен для бронирования.`
+      )) return;
+      if (inPerson) {
+        const result = await authorizedRequest(`/api/admin/rentals/${safeId}/return-in-person`, { method: "POST" });
+        if (result.data.rental.checkCell) window.alert("Аренда завершена. Проверьте ячейку перед использованием, сброс кода не подтверждён.");
+      } else if (attempt?.requestId) {
         await authorizedRequest(
-          `/api/admin/rentals/${safeId}/confirm-returned/${encodeURIComponent(attempt.requestId)}`,
+          `/api/admin/rentals/${safeId}/confirm-returned/${encodeURIComponent(attempt.requestId)}${guard}`,
           { method: "POST" },
         );
       } else {
-        await authorizedRequest(`/api/admin/rentals/${safeId}/manual-return`, {
+        await authorizedRequest(`/api/admin/rentals/${safeId}/manual-return${guard}`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ cellId: btn.dataset.rentalDetailConfirmReturned }),
         });
       }
-      showToast("success", "Возврат подтверждён, товар снова доступен для аренды.");
+      showToast("success", inPerson
+        ? "Аренда завершена. Товар принят без размещения."
+        : "Возврат подтверждён, товар снова доступен для аренды.");
       await reloadRentalsContext();
       if (state.inventory.selectedLockerId) {
         await loadInventoryCells();

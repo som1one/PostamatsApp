@@ -1,5 +1,11 @@
 import type { RentalListItem } from "@/shared/api/types";
 
+export function canStartRentalReturn(
+  rental: Pick<RentalListItem, "status" | "actualEndAt">,
+): boolean {
+  return !isRentalFinished(rental) && ["active", "overdue", "incident"].includes(rental.status);
+}
+
 // Терминальные статусы аренды, для которых не нужно показывать
 // deadline-overlay, даже если plannedEndAt уже в прошлом.
 //
